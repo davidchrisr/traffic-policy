@@ -825,15 +825,17 @@ counts), and other (Suricata metadata and conditions), so a flood of one kind
 cannot displace another. Blocked samples are grouped by rule, instance, and
 direction, and the group with the most is trimmed first, so one instance
 scanning into the catch-all only displaces its own older samples in that
-direction. Blocked counts leave by age, minute buckets after one day and hour
-buckets after 180 days, and oldest first only when the blocked allocation is
-still exceeded after its samples are trimmed. Audit has a separate allocation.
-Admin changes record the client address and User-Agent in their audit details;
-History shows the address and browser family. Policy changes also record their
-revisions and what changed, computed from the previous and new policy while
-saving: complete values for created and deleted rules and instances, and before
-and after values of the changed fields otherwise. SQLite page and journal limits
-reserve overhead independently of enforcement state.
+direction. Blocked counts leave by age once the whole bucket is past the limit:
+one day for minute buckets and 180 days for hour buckets. They leave for space
+only when the blocked allocation is still exceeded after its samples are
+trimmed, in order of bucket end, so an hour row leaves only after the minute
+rows within it. Audit has a separate allocation. Admin changes record the client
+address and User-Agent in their audit details; History shows the address and
+browser family. Policy changes also record their revisions and what changed,
+computed from the previous and new policy while saving: complete values for
+created and deleted rules and instances, and before and after values of the
+changed fields otherwise. SQLite page and journal limits reserve overhead
+independently of enforcement state.
 
 Collection jobs retain their event identities and chunk progress until batch
 persistence and the source checkpoint succeed. Accounting uses a staged copy;

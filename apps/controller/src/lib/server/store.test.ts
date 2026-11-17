@@ -2252,6 +2252,47 @@ describe("history limits per kind", () => {
     }
   });
 
+  it("keeps the count bucket containing each age cutoff", async () => {
+    const store = await database();
+    const sql = new DatabaseSync(store.path);
+
+    try {
+      const insert = sql.prepare(
+        "INSERT INTO blocked_counts VALUES(?,'rule','outgoing',?,?,1)",
+      );
+
+      // A day before the clock is 12:00:30, inside the 12:00 minute; 180 days before is inside
+      // the 12:00 hour.
+      for (const [resolution, bucket] of [
+        [60, "2026-11-15T11:59:00.000Z"],
+        [60, "2026-11-15T12:00:00.000Z"],
+        [3600, "2026-05-20T11:00:00.000Z"],
+        [3600, "2026-05-20T12:00:00.000Z"],
+      ] as const)
+        insert.run(instanceA, resolution, bucket);
+
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(Date.parse("2026-11-16T12:00:30.000Z"));
+      store.prune();
+
+      expect(
+        sql
+          .prepare(
+            "SELECT resolution,bucket FROM blocked_counts ORDER BY resolution",
+          )
+          .all()
+          .map((row) => [row.resolution, row.bucket]),
+      ).toEqual([
+        [60, "2026-11-15T12:00:00.000Z"],
+        [3600, "2026-05-20T12:00:00.000Z"],
+      ]);
+    } finally {
+      vi.useRealTimers();
+      sql.close();
+      store.close();
+    }
+  });
+
   it("indexes DNS answer addresses in canonical form, charges them to DNS history, and drops them with their event", async () => {
     const store = await database();
     const sql = new DatabaseSync(store.path);
@@ -2371,7 +2412,7 @@ describe("history limits per kind", () => {
           .all()
           .map((row) => [row.resolution, row.bucket]),
       ).toEqual([
-        [60, times[1]],
+        [3600, new Date(hour - 3 * 3600000).toISOString()],
         [3600, new Date(hour - 2 * 3600000).toISOString()],
         [60, times[2]],
         [3600, new Date(hour - 3600000).toISOString()],

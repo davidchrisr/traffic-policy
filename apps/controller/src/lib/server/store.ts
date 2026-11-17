@@ -316,7 +316,7 @@ export class ControllerStore {
       CREATE TABLE IF NOT EXISTS blocked_counts (instance_id TEXT NOT NULL, rule_id TEXT NOT NULL, direction TEXT NOT NULL, resolution INTEGER NOT NULL, bucket TEXT NOT NULL, packets INTEGER NOT NULL,
         PRIMARY KEY(instance_id,rule_id,direction,resolution,bucket));
       CREATE INDEX IF NOT EXISTS blocked_count_time ON blocked_counts(resolution,bucket);
-      CREATE INDEX IF NOT EXISTS blocked_count_age ON blocked_counts(bucket,resolution);
+      CREATE INDEX IF NOT EXISTS blocked_count_end ON blocked_counts(unixepoch(bucket)+resolution,resolution);
       CREATE TABLE IF NOT EXISTS dns_answers (event_id TEXT NOT NULL, instance_id TEXT NOT NULL, address TEXT NOT NULL, at TEXT NOT NULL, suggestion_client_ip TEXT, UNIQUE(event_id,address));
       CREATE INDEX IF NOT EXISTS dns_answer_lookup ON dns_answers(instance_id,address,at);
       CREATE INDEX IF NOT EXISTS dns_answer_suggestion ON dns_answers(instance_id,address,suggestion_client_ip,at) WHERE suggestion_client_ip IS NOT NULL;
@@ -1844,6 +1844,11 @@ export class ControllerStore {
         ["blocked_counts", 60, 1],
         ["blocked_counts", 3600, 180],
       ] as const) {
+        // Counts are read from the bucket containing the period start, so the bucket containing
+        // the cutoff stays. Metric reads start at the period start itself.
+        const cutoff =
+          table === "metrics" ? ago(days) : bucketStart(ago(days), resolution);
+
         if (
           !this.drain(
             table,
@@ -1851,7 +1856,7 @@ export class ControllerStore {
             due,
             PRUNE_CHUNK * 8,
             resolution,
-            ago(days),
+            cutoff,
           )
         )
           return false;
@@ -1908,6 +1913,7 @@ export class ControllerStore {
       }
 
       // Every count row is charged the same size, so the oldest needed rows go in a few statements.
+      // Rows go by bucket end, so an hour row leaves only after the minute rows within it.
       let counts =
         blocked > 0n
           ? (blocked + BigInt(BLOCKED_COUNT_ROW_BYTES - 1)) /
@@ -1915,7 +1921,7 @@ export class ControllerStore {
           : 0n;
 
       const oldestCounts = this.database.prepare(
-        "DELETE FROM blocked_counts WHERE rowid IN (SELECT rowid FROM blocked_counts ORDER BY bucket,resolution LIMIT ?)",
+        "DELETE FROM blocked_counts WHERE rowid IN (SELECT rowid FROM blocked_counts ORDER BY unixepoch(bucket)+resolution,resolution LIMIT ?)",
       );
 
       while (counts > 0n) {
