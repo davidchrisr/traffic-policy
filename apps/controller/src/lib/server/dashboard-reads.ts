@@ -804,6 +804,10 @@ export class DashboardReads {
           ? 60
           : 3600;
 
+    // Drop rows keep minute buckets for a day and hour buckets after, like rule counts, so their
+    // window starts at the bucket containing `from`. An empty period stays empty.
+    const deniedResolution = Date.parse(from) >= now - 86400000 ? 60 : 3600;
+    const deniedFrom = duration ? bucketStart(from, deniedResolution) : from;
     const filters = ["resolution=?", "bucket>=?", "bucket<?"];
     const args: (string | number)[] = [resolution, from, to];
     const active = policy.instances.map((instance) => instance.id);
@@ -921,6 +925,8 @@ export class DashboardReads {
     }
 
     const where = filters.join(" AND ");
+    // The same filters over the drop buckets: only the resolution and start differ.
+    const deniedArgs = [deniedResolution, deniedFrom, ...args.slice(2)];
 
     const totals = this.database
       .prepare(
@@ -928,11 +934,16 @@ export class DashboardReads {
       )
       .get(...args)!;
 
+    // Measured services first, then services that were only denied, so denials cannot push
+    // measured traffic out of the listing.
     const rows = this.database
       .prepare(
-        `SELECT instance_id,direction,peer_ip,protocol,port,tp_sum(sent) AS sent,tp_sum(received) AS received FROM metrics WHERE ${where} GROUP BY instance_id,direction,peer_ip,protocol,port ORDER BY instance_id,peer_ip,protocol,port LIMIT 1001`,
+        `WITH measured AS (SELECT instance_id,direction,peer_ip,protocol,port,tp_sum(sent) AS sent,tp_sum(received) AS received FROM metrics WHERE ${where} GROUP BY instance_id,direction,peer_ip,protocol,port),
+        denied AS (SELECT instance_id,direction,peer_ip,protocol,port FROM denied_metrics WHERE ${where} EXCEPT SELECT instance_id,direction,peer_ip,protocol,port FROM measured)
+        SELECT * FROM (SELECT *,1 AS has_traffic FROM measured UNION ALL SELECT *,'0','0',0 FROM denied)
+        ORDER BY has_traffic DESC,instance_id,peer_ip,protocol,port LIMIT 1001`,
       )
-      .all(...args);
+      .all(...args, ...deniedArgs);
 
     const services = rows.slice(0, 1000).map((row) => {
       const scope = {

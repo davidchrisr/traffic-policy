@@ -160,31 +160,35 @@ Monitor filters accept instance, peer IP, domain, hostname, direction, protocol,
 service port, and a retained period within 180 days. Totals cover the full
 selection; the service list indicates truncation beyond 1,000 entries. Missing
 buckets are unmeasured. Transfer totals are decimal strings, not floating-point
-JSON. `eventSummary` is null unless the request has an `instanceId` and
-`events=recent` or `events=full`. Its `events` groups the newest 5,000 matching
-events in the period by type, direction, protocol, port, and the rule recorded
-on blocked samples, with a decimal-string count and last time; `eventsLimited`
-is set when more events matched. A recent summary reads at most the period's
-newest 100,000 events of any instance; when that stops it before the period
-start, `scannedFrom` is the oldest time read, otherwise null. A full summary
-reads the whole period and returns 409 `event_scan_busy` while another full
-summary runs. It returns the newest 100 groups and sets `eventsTruncated` beyond
-that. `blockedTotals` lists each Block rule and direction with counted `packets`
-and recorded `samples` over the same window, which starts at the minute (within
-the last day) or hour containing `from`; more packets than samples means the
-rule's destination rows are incomplete. `reviews` lists the scopes of
-needs-review requests that match a listed service. `unregistered` reports drops
-of connections with no instance on either end in the period: `clientPackets` and
-`upstreamPackets` counted by the side they arrived on, over the same counter
-buckets as `blockedTotals`, and `drops`, the newest 5,000 sampled drops grouped
-by `side`, `clientIp` (the address that started the connection), `peerIp`,
-`protocol`, and `port`, newest first. Each group has a `samples` count,
-`firstAt`, `lastAt`, `request` (set while the client has a host Request), and
-`gateway`, the gateway services its protocol and port match when `peerIp` is a
-gateway address, otherwise null. Client-side groups at the gateway's DNS service
-list in `names` up to eight names the client looked up from a minute before
-`firstAt` to `lastAt`. It returns the newest 50 groups and sets `dropsTruncated`
-beyond that; `samplesLimited` is set when more samples matched.
+JSON. Services without traffic in the period that have sampled drops of instance
+traffic in the minute (within the last day) or hour buckets that overlap it,
+including a partial bucket at either edge, are listed after services with
+traffic, with zero transfer totals. `eventSummary` is null unless the request
+has an `instanceId` and `events=recent` or `events=full`. Its `events` groups
+the newest 5,000 matching events in the period by type, direction, protocol,
+port, and the rule recorded on blocked samples, with a decimal-string count and
+last time; `eventsLimited` is set when more events matched. A recent summary
+reads at most the period's newest 100,000 events of any instance; when that
+stops it before the period start, `scannedFrom` is the oldest time read,
+otherwise null. A full summary reads the whole period and returns 409
+`event_scan_busy` while another full summary runs. It returns the newest 100
+groups and sets `eventsTruncated` beyond that. `blockedTotals` lists each Block
+rule and direction with counted `packets` and recorded `samples` over the same
+window, which starts at the minute (within the last day) or hour containing
+`from`; more packets than samples means the rule's destination rows are
+incomplete. `reviews` lists the scopes of needs-review requests that match a
+listed service. `unregistered` reports drops of connections with no instance on
+either end in the period: `clientPackets` and `upstreamPackets` counted by the
+side they arrived on, over the same counter buckets as `blockedTotals`, and
+`drops`, the newest 5,000 sampled drops grouped by `side`, `clientIp` (the
+address that started the connection), `peerIp`, `protocol`, and `port`, newest
+first. Each group has a `samples` count, `firstAt`, `lastAt`, `request` (set
+while the client has a host Request), and `gateway`, the gateway services its
+protocol and port match when `peerIp` is a gateway address, otherwise null.
+Client-side groups at the gateway's DNS service list in `names` up to eight
+names the client looked up from a minute before `firstAt` to `lastAt`. It
+returns the newest 50 groups and sets `dropsTruncated` beyond that;
+`samplesLimited` is set when more samples matched.
 
 History audit entries include `subjectRule`, the current rule when the subject
 is a rule that still exists, otherwise the newest complete rule recorded in the

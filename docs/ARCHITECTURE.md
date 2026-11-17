@@ -820,18 +820,22 @@ SQLite stores desired and confirmed policy separately. Mutation checks the
 expected revision and advances it atomically; confirmation checks its exact
 policy hash. Observation history has one logical allocation per kind, each
 trimmed oldest first: traffic (traffic events and metric rows), DNS (events and
-the answer addresses indexed for request names), blocked packets (samples and
-counts), and other (Suricata metadata and conditions), so a flood of one kind
-cannot displace another. Blocked samples are grouped by rule, instance, and
-direction, and the group with the most is trimmed first, so one instance
-scanning into the catch-all only displaces its own older samples in that
-direction. Blocked counts leave by age once the whole bucket is past the limit:
-one day for minute buckets and 180 days for hour buckets. They leave for space
-only when the blocked allocation is still exceeded after its samples are
-trimmed, in order of bucket end, so an hour row leaves only after the minute
-rows within it. Audit has a separate allocation. Admin changes record the client
-address and User-Agent in their audit details; History shows the address and
-browser family. Policy changes also record their revisions and what changed,
+the answer addresses indexed for request names), blocked packets (samples,
+per-service drop rows, and counts), and other (Suricata metadata and
+conditions), so a flood of one kind cannot displace another. Per-service drop
+rows and blocked counts leave by age once the whole bucket is past the limit:
+one day for minute buckets and 180 days for hour buckets. Beyond that, blocked
+samples and drop rows are charged to their instance and direction, and the one
+with the most is trimmed first: within it, the rule whose samples take the most
+space, or its drop rows if those take more, lose their oldest first. One
+instance scanned on many ports therefore displaces only its own older samples
+and drop rows in that direction. Blocked counts leave oldest first only when the
+allocation is still exceeded after every sample and drop row is gone. Drop rows
+and counts trimmed for space go in order of bucket end, so an hour row leaves
+only after the minute rows within it; the two resolutions can still cover
+different periods. Audit has a separate allocation. Admin changes record the
+client address and User-Agent in their audit details; History shows the address
+and browser family. Policy changes also record their revisions and what changed,
 computed from the previous and new policy while saving: complete values for
 created and deleted rules and instances, and before and after values of the
 changed fields otherwise. SQLite page and journal limits reserve overhead
@@ -990,6 +994,20 @@ to the selected period. Only an IP with one observed hostname joins a named
 group; other IPs appear under an IP addresses node so aliases cannot duplicate
 byte totals. DNS questions do not label the resolver as the queried site. Names
 never grant access.
+
+Monitor also lists services whose connections were dropped. Each blocked sample
+with an instance marks its service in a minute and an hour bucket, under the
+instance the gateway recorded, so a service with drops and traffic has one row;
+drops are not counted and never add to byte totals or the timeline. A period
+reads minute buckets when it starts within the last day, otherwise hour buckets,
+each one that overlaps the period, so a service dropped up to a minute or an
+hour outside the period at either edge is listed; an empty period lists none.
+Within the 1,000-service listing, services with traffic come first and services
+with only drops follow, so a scan cannot push measured traffic out. When the
+last listed service has no traffic, every cut service has only drops, so Monitor
+says so without marking its sums partial; gateways never report traffic of zero
+bytes. Drops with no instance stay under unregistered drops, and denied DNS
+lookups are not listed as Monitor rows.
 
 The inspector summarizes retained events only for a selected instance, and only
 when the request asks for it: on a scope, period, or explicit refresh change,

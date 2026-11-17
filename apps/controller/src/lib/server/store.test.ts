@@ -2179,6 +2179,15 @@ describe("history limits per kind", () => {
 
       const sample = Buffer.byteLength(JSON.stringify(flood[0])) + 256;
 
+      // Per-service drop rows share the allocation and stay while samples remain.
+      const drops = () =>
+        Number(
+          sql.prepare("SELECT COUNT(*) AS count FROM denied_metrics").get()!
+            .count,
+        );
+
+      const dropBytes = drops() * 512;
+
       store.mutation(
         store.desired().revision,
         "settings-updated",
@@ -2187,7 +2196,7 @@ describe("history limits per kind", () => {
           ...policy,
           settings: {
             ...policy.settings,
-            blockedHistoryBytes: String(sample * 12),
+            blockedHistoryBytes: String(sample * 12 + dropBytes),
           },
         }),
       );
@@ -2198,9 +2207,162 @@ describe("history limits per kind", () => {
         ...quiet.map((event) => event.id),
         ...flood.slice(-10).map((event) => event.id),
       ]);
+      expect(drops() * 512).toBe(dropBytes);
       expect(BigInt(store.resources().historyUsedBytes.blocked)).toBe(
-        BigInt(sample * 12),
+        BigInt(sample * 12 + dropBytes),
       );
+    } finally {
+      sql.close();
+      store.close();
+    }
+  });
+
+  it("trims a scan within the scanned instance and direction, minute drop rows before their hour", async () => {
+    const store = await database();
+    const sql = new DatabaseSync(store.path);
+
+    try {
+      const catchAll = store.desired().rules[0]!.id;
+      // The start of the last full hour, so minute rows are within their one day.
+      const hour = Math.floor(Date.now() / 3600000) * 3600000 - 3600000;
+
+      const at = (offset: number) =>
+        new Date(hour + offset * 1000).toISOString();
+
+      const quiet = blocked(catchAll, instanceB, at(2));
+
+      // A's incoming drop rows end before any of its outgoing ones, so only the direction keeps
+      // them out of the trim.
+      const inbound = {
+        ...blocked(catchAll, instanceA, at(3)),
+        direction: "incoming" as const,
+      };
+
+      // Instance A is probed on a new port every 30 seconds for 20 minutes, so each probe adds a
+      // minute drop row and an hour drop row, all hour rows in the first hour.
+      const scan = Array.from({ length: 40 }, (_, index) => ({
+        ...blocked(catchAll, instanceA, at(60 + index * 30)),
+        port: 20000 + index,
+      }));
+
+      store.ingest({
+        protocolVersion: 1,
+        epoch: randomUUID(),
+        sequence: "1",
+        events: [quiet, inbound, ...scan],
+      });
+
+      const rows = (instance: string, direction = "outgoing") =>
+        sql
+          .prepare(
+            "SELECT port,resolution,bucket FROM denied_metrics WHERE instance_id=? AND direction=? ORDER BY bucket,resolution,port",
+          )
+          .all(instance, direction)
+          .map((row) => [row.port, row.resolution, row.bucket]);
+
+      const before = rows(instanceA);
+      const used = BigInt(store.resources().historyUsedBytes.blocked);
+
+      // A's drop rows are its largest part, and the excess is its 40 minute rows: each ends before
+      // the hour rows, while B's rows, which end earlier, stay.
+      store.mutation(
+        store.desired().revision,
+        "settings-updated",
+        "Settings",
+        (policy) => ({
+          ...policy,
+          settings: {
+            ...policy.settings,
+            blockedHistoryBytes: String(used - 40n * 512n),
+          },
+        }),
+      );
+
+      expect(before).toHaveLength(80);
+      expect(rows(instanceA)).toEqual(
+        before.filter(([, resolution]) => resolution === 3600),
+      );
+      expect(rows(instanceA, "incoming")).toHaveLength(2);
+      expect(rows(instanceB)).toHaveLength(2);
+      expect(ids(sql, "blocked")).toEqual([
+        quiet.id,
+        inbound.id,
+        ...scan.map((event) => event.id),
+      ]);
+    } finally {
+      sql.close();
+      store.close();
+    }
+  });
+
+  it("trims the instance and direction whose samples and drop rows together take the most", async () => {
+    const store = await database();
+    const sql = new DatabaseSync(store.path);
+
+    try {
+      const catchAll = store.desired().rules[0]!.id;
+      // The start of the last full hour, so minute rows are within their one day.
+      const hour = Math.floor(Date.now() / 3600000) * 3600000 - 3600000;
+
+      const at = (offset: number) =>
+        new Date(hour + offset * 1000).toISOString();
+
+      // Within one minute, A is probed on 8 ports and B on one port, so B's samples are the
+      // largest single part while A's samples and drop rows add up to more.
+      const probes = Array.from({ length: 20 }, (_, index) => ({
+        ...blocked(catchAll, instanceA, at(index)),
+        port: 20000 + Math.min(index, 7),
+      }));
+
+      const repeats = Array.from({ length: 21 }, (_, index) => ({
+        ...blocked(catchAll, instanceB, at(20 + index)),
+        port: 20000,
+      }));
+
+      store.ingest({
+        protocolVersion: 1,
+        epoch: randomUUID(),
+        sequence: "1",
+        events: [...probes, ...repeats],
+      });
+
+      const part = (name: string) =>
+        BigInt(
+          String(
+            sql
+              .prepare("SELECT bytes FROM storage_usage WHERE name=?")
+              .get(name)!.bytes,
+          ),
+        );
+
+      const samplesA = part(`events:blocked:${catchAll}:${instanceA}:outgoing`);
+      const dropsA = part(`denied:${instanceA}:outgoing`);
+      const samplesB = part(`events:blocked:${catchAll}:${instanceB}:outgoing`);
+      const dropsB = part(`denied:${instanceB}:outgoing`);
+
+      expect(samplesB > samplesA && samplesB > dropsA).toBe(true);
+      expect(samplesA + dropsA > samplesB + dropsB).toBe(true);
+
+      const sample = BigInt(Buffer.byteLength(JSON.stringify(probes[0])) + 256);
+      const used = BigInt(store.resources().historyUsedBytes.blocked);
+
+      store.mutation(
+        store.desired().revision,
+        "settings-updated",
+        "Settings",
+        (policy) => ({
+          ...policy,
+          settings: {
+            ...policy.settings,
+            blockedHistoryBytes: String(used - 2n * sample),
+          },
+        }),
+      );
+
+      expect(ids(sql, "blocked")).toEqual([
+        ...probes.slice(2).map((event) => event.id),
+        ...repeats.map((event) => event.id),
+      ]);
     } finally {
       sql.close();
       store.close();
@@ -2243,8 +2405,11 @@ describe("history limits per kind", () => {
         packets: "42",
         samplesSince: sample.observedAt,
       });
+      // The sample's service has a minute and an hour drop row beside the two count rows.
       expect(store.resources().historyUsedBytes.blocked).toBe(
-        String(Buffer.byteLength(JSON.stringify(sample)) + 256 + 2 * 256),
+        String(
+          Buffer.byteLength(JSON.stringify(sample)) + 256 + 2 * 256 + 2 * 512,
+        ),
       );
     } finally {
       sql.close();
@@ -2252,12 +2417,16 @@ describe("history limits per kind", () => {
     }
   });
 
-  it("keeps the count bucket containing each age cutoff", async () => {
+  it("keeps the drop and count bucket containing each age cutoff", async () => {
     const store = await database();
     const sql = new DatabaseSync(store.path);
 
     try {
-      const insert = sql.prepare(
+      const insertDrop = sql.prepare(
+        "INSERT INTO denied_metrics VALUES(?,'outgoing','203.0.113.1',6,443,?,?)",
+      );
+
+      const insertCount = sql.prepare(
         "INSERT INTO blocked_counts VALUES(?,'rule','outgoing',?,?,1)",
       );
 
@@ -2268,26 +2437,80 @@ describe("history limits per kind", () => {
         [60, "2026-11-15T12:00:00.000Z"],
         [3600, "2026-05-20T11:00:00.000Z"],
         [3600, "2026-05-20T12:00:00.000Z"],
-      ] as const)
-        insert.run(instanceA, resolution, bucket);
+      ] as const) {
+        insertDrop.run(instanceA, resolution, bucket);
+        insertCount.run(instanceA, resolution, bucket);
+      }
 
       vi.useFakeTimers({ toFake: ["Date"] });
       vi.setSystemTime(Date.parse("2026-11-16T12:00:30.000Z"));
       store.prune();
 
+      for (const table of ["denied_metrics", "blocked_counts"])
+        expect(
+          sql
+            .prepare(
+              `SELECT resolution,bucket FROM ${table} ORDER BY resolution`,
+            )
+            .all()
+            .map((row) => [row.resolution, row.bucket]),
+        ).toEqual([
+          [60, "2026-11-15T12:00:00.000Z"],
+          [3600, "2026-05-20T12:00:00.000Z"],
+        ]);
+    } finally {
+      vi.useRealTimers();
+      sql.close();
+      store.close();
+    }
+  });
+
+  it("marks each denied service once per bucket, under the recorded instance", async () => {
+    const store = await database();
+    const sql = new DatabaseSync(store.path);
+
+    try {
+      const catchAll = store.desired().rules[0]!.id;
+      const now = new Date().toISOString();
+      const first = blocked(catchAll, instanceA, now);
+
+      const batch = {
+        protocolVersion: 1 as const,
+        epoch: randomUUID(),
+        sequence: "1",
+        events: [
+          first,
+          blocked(catchAll, instanceA, now),
+          { ...blocked(catchAll, instanceA, now), port: null },
+          // An unregistered drop has no instance and stays out of Monitor services.
+          {
+            ...blocked(catchAll, instanceA, now),
+            instanceId: null,
+            direction: null,
+            ruleId: null,
+            details: { clientIp: "10.22.250.5", unregistered: "client" },
+          },
+        ],
+      };
+
+      store.ingest(batch);
+      // A later batch that repeats an event adds nothing.
+      store.ingest({ ...batch, sequence: "2", events: [first] });
+
       expect(
         sql
           .prepare(
-            "SELECT resolution,bucket FROM blocked_counts ORDER BY resolution",
+            "SELECT instance_id,peer_ip,protocol,port,resolution FROM denied_metrics ORDER BY resolution,port",
           )
           .all()
-          .map((row) => [row.resolution, row.bucket]),
+          .map((row) => Object.values(row)),
       ).toEqual([
-        [60, "2026-11-15T12:00:00.000Z"],
-        [3600, "2026-05-20T12:00:00.000Z"],
+        [instanceA, "10.22.242.99", 17, -1, 60],
+        [instanceA, "10.22.242.99", 17, 18083, 60],
+        [instanceA, "10.22.242.99", 17, -1, 3600],
+        [instanceA, "10.22.242.99", 17, 18083, 3600],
       ]);
     } finally {
-      vi.useRealTimers();
       sql.close();
       store.close();
     }
@@ -2355,6 +2578,85 @@ describe("history limits per kind", () => {
     }
   });
 
+  it("trims drop rows by bucket end across slices, leaving each hour row for after its minutes", async () => {
+    const store = await database();
+    const sql = new DatabaseSync(store.path);
+
+    try {
+      // Two full hours ending an hour ago: 80 services in every minute, plus their hour rows.
+      const first = Math.floor(Date.now() / 3600000) * 3600000 - 3 * 3600000;
+
+      const minute = (hour: number, index: number) =>
+        new Date(first + hour * 3600000 + index * 60000).toISOString();
+
+      const limit = (rows: number) =>
+        store.mutation(
+          store.desired().revision,
+          "settings-updated",
+          "Settings",
+          (policy) => ({
+            ...policy,
+            settings: {
+              ...policy.settings,
+              blockedHistoryBytes: String(rows * 512),
+            },
+          }),
+        );
+
+      // The limit is set first, so the rows below arrive as if a save had just shrunk it.
+      limit(9760 - 4800);
+
+      const insert = sql.prepare(
+        "INSERT INTO denied_metrics VALUES(?,'outgoing','203.0.113.1',6,?,?,?)",
+      );
+
+      sql.exec("BEGIN");
+
+      for (const hour of [0, 1])
+        for (let port = 1; port <= 80; port++) {
+          insert.run(instanceA, port, 3600, minute(hour, 0));
+
+          for (let index = 0; index < 60; index++)
+            insert.run(instanceA, port, 60, minute(hour, index));
+        }
+
+      sql.exec("COMMIT");
+
+      const remaining = () =>
+        sql
+          .prepare(
+            "SELECT resolution,COUNT(*) AS count,MIN(bucket) AS first FROM denied_metrics GROUP BY resolution,bucket>=? ORDER BY 1,3",
+          )
+          .all(minute(1, 0))
+          .map((row) => [row.resolution, row.count, row.first]);
+
+      // Trimming the first hour's 4,800 minute rows takes two slices of 4,096. Its last minute
+      // ends with the hour, and the tie goes to the minute row.
+      expect(store.prune(0)).toBe(false);
+      expect(
+        sql.prepare("SELECT COUNT(*) AS count FROM denied_metrics").get()!
+          .count,
+      ).toBe(9760 - 4096);
+      expect(store.prune(0)).toBe(true);
+      expect(remaining()).toEqual([
+        [60, 4800, minute(1, 0)],
+        [3600, 80, minute(0, 0)],
+        [3600, 80, minute(1, 0)],
+      ]);
+
+      // The first hour's rows leave before any minute row of the second hour.
+      limit(9760 - 4880);
+
+      expect(remaining()).toEqual([
+        [60, 4800, minute(1, 0)],
+        [3600, 80, minute(1, 0)],
+      ]);
+    } finally {
+      sql.close();
+      store.close();
+    }
+  });
+
   it("trims the oldest blocked counts once no samples remain over the limit", async () => {
     const store = await database();
     const sql = new DatabaseSync(store.path);
@@ -2403,6 +2705,11 @@ describe("history limits per kind", () => {
 
       expect(
         sql.prepare("SELECT COUNT(*) AS count FROM events").get()!.count,
+      ).toBe(0);
+      // Drop rows leave before rule counts.
+      expect(
+        sql.prepare("SELECT COUNT(*) AS count FROM denied_metrics").get()!
+          .count,
       ).toBe(0);
       expect(
         sql

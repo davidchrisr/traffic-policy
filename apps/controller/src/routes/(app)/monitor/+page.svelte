@@ -90,7 +90,14 @@
 
   const model = $derived(view.model),
     roster = $derived(view.roster),
-    listingTruncated = $derived(view.servicesTruncated),
+    // Services with traffic come first and always carry bytes, so a cut listing that ends in a
+    // service with zero totals left out only services with dropped packets.
+    deniedTruncated = $derived(
+      view.servicesTruncated &&
+        roster.at(-1)?.sentBytes === "0" &&
+        roster.at(-1)?.receivedBytes === "0",
+    ),
+    listingTruncated = $derived(view.servicesTruncated && !deniedTruncated),
     error = $derived(view.error),
     refreshing = $derived(view.busy),
     hasMeasurements = $derived(view.hasMeasurements),
@@ -590,6 +597,8 @@
         The first 1,000 services are shown. Instance, name, and destination sums
         cover visible services; selection totals and the timeline cover the
         complete selection.
+      </p>{:else if deniedTruncated}<p class="text-pending mb-3 text-xs">
+        Some services with only dropped packets are not shown.
       </p>{/if}
     {#if model.namesTruncated}<p class="text-pending mb-3 text-xs">
         Name observations are limited for this period. Use a shorter period for

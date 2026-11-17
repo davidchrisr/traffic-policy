@@ -162,6 +162,9 @@ const REQUEST_ROW_BYTES = 512n;
 
 const BLOCKED_COUNT_ROW_BYTES = 256;
 
+// A service that had sampled drops in one bucket, charged to blocked history like a metric row.
+const DENIED_METRIC_ROW_BYTES = 512;
+
 // One indexed address of a DNS answer, charged to DNS history. A row with its suggestion index
 // entry measured about 400 bytes.
 const DNS_ANSWER_ROW_BYTES = 512;
@@ -173,6 +176,7 @@ export const PRUNE_SLICE_MS = 100;
 const PRUNE_CHUNK = 512;
 
 // Minute buckets cover the last day and hour buckets the last 180 days, like traffic metrics.
+// Drop rows per service use the same buckets.
 const BLOCKED_COUNT_RESOLUTIONS = [60, 3600] as const;
 
 // The retention group of an event. Blocked samples are grouped by rule, instance, and direction
@@ -360,6 +364,19 @@ export class ControllerStore {
       CREATE INDEX IF NOT EXISTS host_request_retention_time ON host_requests(julianday(last_at),client_ip);
       CREATE TRIGGER IF NOT EXISTS usage_host_request_insert AFTER INSERT ON host_requests BEGIN UPDATE storage_usage SET bytes=bytes+512 WHERE name='host_requests'; END;
       CREATE TRIGGER IF NOT EXISTS usage_host_request_delete AFTER DELETE ON host_requests BEGIN UPDATE storage_usage SET bytes=bytes-512 WHERE name='host_requests'; END;
+      CREATE TABLE IF NOT EXISTS denied_metrics (instance_id TEXT NOT NULL, direction TEXT NOT NULL, peer_ip TEXT NOT NULL, protocol INTEGER NOT NULL, port INTEGER NOT NULL,
+        resolution INTEGER NOT NULL, bucket TEXT NOT NULL,
+        PRIMARY KEY(instance_id,direction,peer_ip,protocol,port,resolution,bucket));
+      CREATE INDEX IF NOT EXISTS denied_metric_time ON denied_metrics(resolution,bucket);
+      CREATE INDEX IF NOT EXISTS denied_metric_end ON denied_metrics(instance_id,direction,unixepoch(bucket)+resolution,resolution);
+      INSERT OR IGNORE INTO storage_usage SELECT 'denied:'||instance_id||':'||direction,COUNT(*)*${DENIED_METRIC_ROW_BYTES} FROM denied_metrics GROUP BY instance_id,direction;
+      CREATE TRIGGER IF NOT EXISTS usage_denied_metric_insert AFTER INSERT ON denied_metrics BEGIN
+        INSERT INTO storage_usage VALUES('denied:'||NEW.instance_id||':'||NEW.direction,${DENIED_METRIC_ROW_BYTES}) ON CONFLICT(name) DO UPDATE SET bytes=bytes+excluded.bytes;
+      END;
+      CREATE TRIGGER IF NOT EXISTS usage_denied_metric_delete AFTER DELETE ON denied_metrics BEGIN
+        UPDATE storage_usage SET bytes=bytes-${DENIED_METRIC_ROW_BYTES} WHERE name='denied:'||OLD.instance_id||':'||OLD.direction;
+        DELETE FROM storage_usage WHERE name='denied:'||OLD.instance_id||':'||OLD.direction AND bytes<=0;
+      END;
     `);
   }
   close() {
@@ -398,7 +415,9 @@ export class ControllerStore {
       traffic: this.groupUsage("events:traffic") + this.usage("metrics"),
       dns: this.groupUsage("events:dns") + this.usage("dns_answers"),
       blocked:
-        this.groupUsage("events:blocked:*") + this.usage("blocked_counts"),
+        this.groupUsage("events:blocked:*") +
+        this.usage("blocked_counts") +
+        this.groupUsage("denied:*"),
       other: this.groupUsage("events:other"),
     };
   }
@@ -997,6 +1016,10 @@ export class ControllerStore {
         "INSERT INTO blocked_counts VALUES(?,?,?,?,?,?) ON CONFLICT(instance_id,rule_id,direction,resolution,bucket) DO UPDATE SET packets=packets+excluded.packets",
       );
 
+      const addDenied = this.database.prepare(
+        "INSERT OR IGNORE INTO denied_metrics VALUES(?,?,?,?,?,?,?)",
+      );
+
       // Denials can arrive after the policy that decides their scope. A denied scope the current
       // policy decides is applying until the gateway confirms that policy, and a denial arriving
       // after confirmation predates it. A Request belongs to the client's current instance and is
@@ -1229,6 +1252,26 @@ export class ControllerStore {
               );
           }
         }
+
+        // A service with sampled drops is marked per bucket under the instance the gateway
+        // recorded, like traffic, so Monitor lists denied services beside measured ones.
+        if (
+          event.type === "blocked" &&
+          event.instanceId &&
+          event.direction &&
+          event.peerIp &&
+          event.protocol !== null
+        )
+          for (const resolution of BLOCKED_COUNT_RESOLUTIONS)
+            addDenied.run(
+              event.instanceId,
+              event.direction,
+              event.peerIp,
+              event.protocol,
+              event.port ?? -1,
+              resolution,
+              bucketStart(event.observedAt, resolution),
+            );
 
         const context =
           event.instanceId && client.success
@@ -1743,6 +1786,39 @@ export class ControllerStore {
 
     return { removed, done: true };
   }
+  // Deletes the oldest rows matching `where` of a table whose rows are all charged `size` bytes,
+  // until at least `excess` bytes are gone, no rows remain, or the slice ends. Rows go by bucket
+  // end, so an hour row leaves only after the minute rows within it.
+  private trimBuckets(
+    table: "blocked_counts" | "denied_metrics",
+    size: number,
+    excess: bigint,
+    due: () => boolean,
+    where = "1",
+    ...params: string[]
+  ) {
+    const oldest = this.database.prepare(
+      `DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE ${where} ORDER BY unixepoch(bucket)+resolution,resolution LIMIT ?)`,
+    );
+
+    const chunk = BigInt(PRUNE_CHUNK * 8);
+    let rows = excess > 0n ? (excess + BigInt(size - 1)) / BigInt(size) : 0n;
+    let removed = 0n;
+
+    while (rows > 0n) {
+      const step = rows < chunk ? rows : chunk;
+      const changes = BigInt(oldest.run(...params, Number(step)).changes);
+
+      rows -= changes;
+      removed += changes * BigInt(size);
+
+      if (changes < step) break;
+
+      if (rows > 0n && due()) return { removed, done: false };
+    }
+
+    return { removed, done: true };
+  }
   private trimGroup(group: string, excess: bigint, due: () => boolean) {
     return this.trimOldest(
       "events",
@@ -1755,7 +1831,7 @@ export class ControllerStore {
   // Deletes the rows matching `where`, `chunk` at a time, until none remain or the slice ends,
   // and reports whether none remain.
   private drain(
-    table: "events" | "audit" | "metrics" | "blocked_counts",
+    table: "events" | "audit" | "metrics" | "blocked_counts" | "denied_metrics",
     where: string,
     due: () => boolean,
     chunk: number,
@@ -1843,9 +1919,11 @@ export class ControllerStore {
         ["metrics", 3600, 180],
         ["blocked_counts", 60, 1],
         ["blocked_counts", 3600, 180],
+        ["denied_metrics", 60, 1],
+        ["denied_metrics", 3600, 180],
       ] as const) {
-        // Counts are read from the bucket containing the period start, so the bucket containing
-        // the cutoff stays. Metric reads start at the period start itself.
+        // Drop rows and counts are read from the bucket containing the period start, so the
+        // bucket containing the cutoff stays. Metric reads start at the period start itself.
         const cutoff =
           table === "metrics" ? ago(days) : bucketStart(ago(days), resolution);
 
@@ -1876,35 +1954,69 @@ export class ControllerStore {
       )
         return false;
 
-      // Blocked samples leave the rule, instance, and direction with the most samples first, in
-      // steps that bring it down toward the next largest. Counts leave for space only once no samples remain.
+      // Blocked history is shared by instance and direction: samples of each rule and drop rows
+      // both count toward theirs. The largest instance and direction loses its largest part first,
+      // oldest first, in steps that bring it down toward the next largest, so a scan of one
+      // instance trims only its own history while others are smaller. Rule counts leave for space
+      // only once no samples or drop rows remain.
       let blocked =
         this.historyUsage().blocked - BigInt(settings.blockedHistoryBytes);
 
+      const parts = this.database.prepare(
+        "SELECT name,bytes FROM storage_usage WHERE name GLOB 'events:blocked:*' OR name GLOB 'denied:*'",
+      );
+
       while (blocked > 0n) {
-        const [largest, next] = this.database
-          .prepare(
-            "SELECT name,bytes FROM storage_usage WHERE name GLOB 'events:blocked:*' ORDER BY bytes DESC LIMIT 2",
-          )
-          .all();
+        const scopes = new Map<
+          string,
+          { bytes: bigint; parts: { name: string; bytes: bigint }[] }
+        >();
+
+        for (const row of parts.all()) {
+          const name = String(row.name);
+          const bytes = BigInt(String(row.bytes));
+          // Both names end with the instance and direction: blocked:<rule>:<instance>:<direction>
+          // and denied:<instance>:<direction>.
+          const instance = name.lastIndexOf(":", name.lastIndexOf(":") - 1);
+          const key = name.slice(instance + 1);
+          const scope = scopes.get(key) ?? { bytes: 0n, parts: [] };
+
+          scope.bytes += bytes;
+          scope.parts.push({ name, bytes });
+          scopes.set(key, scope);
+        }
+
+        const [largest, next] = [...scopes.values()].sort((a, b) =>
+          a.bytes < b.bytes ? 1 : a.bytes > b.bytes ? -1 : 0,
+        );
 
         if (!largest) break;
 
-        const lead =
-          BigInt(String(largest.bytes)) - BigInt(String(next?.bytes ?? 0));
-
-        const { removed, done } = this.trimGroup(
-          String(largest.name).slice("events:".length),
-          // Steps of at least 64 KiB toward the next largest, never more than the excess.
-          lead > 65536n
-            ? blocked < lead
-              ? blocked
-              : lead
-            : blocked < 65536n
-              ? blocked
-              : 65536n,
-          due,
+        const [part, runnerUp] = largest.parts.sort((a, b) =>
+          a.bytes < b.bytes ? 1 : a.bytes > b.bytes ? -1 : 0,
         );
+
+        const scopeLead = largest.bytes - (next?.bytes ?? 0n);
+        const partLead = part!.bytes - (runnerUp?.bytes ?? 0n);
+        const lead = scopeLead < partLead ? scopeLead : partLead;
+        // Steps of at least 64 KiB toward the next largest, never more than the excess.
+        const step = lead > 65536n ? lead : 65536n;
+        const excess = blocked < step ? blocked : step;
+
+        const [kind, ...rest] = part!.name.split(":");
+
+        const { removed, done } =
+          kind === "denied"
+            ? this.trimBuckets(
+                "denied_metrics",
+                DENIED_METRIC_ROW_BYTES,
+                excess,
+                due,
+                "instance_id=? AND direction=?",
+                rest.slice(0, -1).join(":"),
+                rest.at(-1)!,
+              )
+            : this.trimGroup(part!.name.slice("events:".length), excess, due);
 
         if (!removed) break;
         blocked -= removed;
@@ -1912,30 +2024,15 @@ export class ControllerStore {
         if (!done || (blocked > 0n && due())) return false;
       }
 
-      // Every count row is charged the same size, so the oldest needed rows go in a few statements.
-      // Rows go by bucket end, so an hour row leaves only after the minute rows within it.
-      let counts =
-        blocked > 0n
-          ? (blocked + BigInt(BLOCKED_COUNT_ROW_BYTES - 1)) /
-            BigInt(BLOCKED_COUNT_ROW_BYTES)
-          : 0n;
-
-      const oldestCounts = this.database.prepare(
-        "DELETE FROM blocked_counts WHERE rowid IN (SELECT rowid FROM blocked_counts ORDER BY unixepoch(bucket)+resolution,resolution LIMIT ?)",
-      );
-
-      while (counts > 0n) {
-        const chunk =
-          counts < BigInt(PRUNE_CHUNK * 8) ? counts : BigInt(PRUNE_CHUNK * 8);
-
-        const removed = BigInt(oldestCounts.run(Number(chunk)).changes);
-
-        counts -= removed;
-
-        if (removed < chunk) break;
-
-        if (counts > 0n && due()) return false;
-      }
+      if (
+        !this.trimBuckets(
+          "blocked_counts",
+          BLOCKED_COUNT_ROW_BYTES,
+          blocked,
+          due,
+        ).done
+      )
+        return false;
 
       // Traffic events and metric rows share one allocation and leave oldest first across both.
       let traffic =

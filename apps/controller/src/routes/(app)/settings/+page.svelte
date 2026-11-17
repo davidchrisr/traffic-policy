@@ -46,7 +46,7 @@
       key: "blockedHistoryBytes",
       label: "Blocked packets",
       usage: "blocked",
-      help: "Blocked packet samples and counts. Samples of the rule and instance with the most are removed first.",
+      help: "Blocked packet samples, dropped services, and counts.",
     },
     {
       key: "otherHistoryBytes",

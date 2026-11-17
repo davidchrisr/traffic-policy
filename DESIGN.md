@@ -161,12 +161,13 @@ Monitor lists instances, destinations, and services above the timeline. The
 desktop list scrolls within 55dvh and supports keyboard scrolling; narrow
 layouts scroll the list with the rest of the Monitor pane. Selection updates
 totals, the chart, and inspector, and the selected row shows its selected state.
-When the service roster is truncated, label sums as covering visible services;
-selection totals and timeline cover the complete selection. Below the timeline,
-an Unregistered drops section appears when the period has any: a field-help line
-with the client-interface and upstream packet counts, then compact rows of the
-newest samples with time, source → destination in monospace, and service and
-side in muted text.
+When services with traffic may be cut from the roster, label sums as covering
+visible services; when only services with drops are cut, say so without that
+label. Selection totals and timeline cover the complete selection. Below the
+timeline, an Unregistered drops section appears when the period has any: a
+field-help line with the client-interface and upstream packet counts, then
+compact rows of the newest samples with time, source → destination in monospace,
+and service and side in muted text.
 
 Refreshes preserve selection and editor drafts. New scope totals and new-period
 lists remain loading or unavailable until matching measurements arrive. A failed

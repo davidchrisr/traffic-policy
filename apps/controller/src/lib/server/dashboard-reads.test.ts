@@ -57,6 +57,7 @@ function fixture() {
  CREATE TABLE events(id TEXT,at TEXT,details TEXT,type TEXT,instance_id TEXT,peer_ip TEXT,question TEXT GENERATED ALWAYS AS (json_extract(details,'$.question')) VIRTUAL,history_group TEXT GENERATED ALWAYS AS (${HISTORY_GROUP}) VIRTUAL);
  CREATE TABLE metrics(instance_id TEXT,direction TEXT,peer_ip TEXT,protocol INTEGER,port INTEGER,resolution INTEGER,bucket TEXT,sent TEXT,received TEXT);
  CREATE TABLE blocked_counts(instance_id TEXT,rule_id TEXT,direction TEXT,resolution INTEGER,bucket TEXT,packets INTEGER);
+ CREATE TABLE denied_metrics(instance_id TEXT,direction TEXT,peer_ip TEXT,protocol INTEGER,port INTEGER,resolution INTEGER,bucket TEXT);
  CREATE TABLE dns_answers(event_id TEXT,instance_id TEXT,address TEXT,at TEXT,suggestion_client_ip TEXT);`);
 
   return { database, reads: new DashboardReads(database) };
@@ -419,6 +420,131 @@ describe("typed dashboard reads", () => {
       "1",
     ]);
     expect(service.names[0]?.domain).toBe("example.co.uk");
+  });
+  it("lists denied services after measured ones from their own buckets", async () => {
+    const { database, reads } = fixture();
+
+    database
+      .prepare("INSERT INTO metrics VALUES(?,?,?,?,?,?,?,?,?)")
+      .run(instanceId, "outgoing", "10.22.242.95", 6, 443, 5, at, "10", "20");
+
+    const denied = database.prepare(
+      "INSERT INTO denied_metrics VALUES(?,?,?,?,?,?,?)",
+    );
+
+    // The measured service sorts after the denied ones by address, so its place comes from its
+    // traffic.
+    for (const [ip, protocol, port, resolution, bucket] of [
+      ["10.22.242.95", 6, 443, 60, at],
+      ["10.22.242.50", 17, 5355, 60, at],
+      ["10.22.242.60", 6, -1, 60, at],
+      // Outside the minute window, and an hour bucket a recent period does not read.
+      ["10.22.242.70", 6, -1, 60, "2026-10-09T23:59:00.000Z"],
+      ["10.22.242.80", 17, 5355, 3600, at],
+      // The minute starting at the period end is outside the period.
+      ["10.22.242.90", 6, -1, 60, "2026-10-10T00:01:00.000Z"],
+    ] as const)
+      denied.run(
+        instanceId,
+        "outgoing",
+        ip,
+        protocol,
+        port,
+        resolution,
+        bucket,
+      );
+
+    database
+      .prepare("INSERT INTO requests VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
+      .run(
+        "request",
+        instanceId,
+        "outgoing",
+        "10.22.242.50",
+        17,
+        5355,
+        "1",
+        at,
+        at,
+        ruleId,
+        "needs-review",
+        "[]",
+      );
+
+    const to = "2026-10-10T00:01:00.000Z";
+    const all = await reads.monitor(at, to, {}, policy, status, Date.parse(to));
+
+    expect(all.sentBytes).toBe("10");
+    expect(all.timeline).toHaveLength(1);
+    expect(
+      all.services.map((service) => [
+        service.peerIp,
+        service.port,
+        service.sentBytes,
+      ]),
+    ).toEqual([
+      ["10.22.242.95", 443, "10"],
+      ["10.22.242.50", 5355, "0"],
+      ["10.22.242.60", null, "0"],
+    ]);
+    expect(all.reviews.map((review) => review.peerIp)).toEqual([
+      "10.22.242.50",
+    ]);
+
+    const peer = await reads.monitor(
+      at,
+      to,
+      { peerIp: "10.22.242.50" },
+      policy,
+      status,
+      Date.parse(to),
+    );
+
+    expect(peer.services.map((service) => service.peerIp)).toEqual([
+      "10.22.242.50",
+    ]);
+
+    // The drop window starts at the minute containing the period start.
+    const late = await reads.monitor(
+      "2026-10-10T00:00:30.000Z",
+      to,
+      {},
+      policy,
+      status,
+      Date.parse(to),
+    );
+
+    expect(late.sentBytes).toBe("0");
+    expect(late.services.map((service) => service.peerIp)).toEqual([
+      "10.22.242.50",
+      "10.22.242.60",
+      "10.22.242.95",
+    ]);
+
+    const empty = await reads.monitor(
+      "2026-10-10T00:00:30.000Z",
+      "2026-10-10T00:00:30.000Z",
+      {},
+      policy,
+      status,
+      Date.parse(to),
+    );
+
+    expect(empty.services).toEqual([]);
+
+    // A period starting over a day ago reads hour buckets.
+    const old = await reads.monitor(
+      at,
+      to,
+      {},
+      policy,
+      status,
+      Date.parse(to) + 2 * 86400000,
+    );
+
+    expect(old.services.map((service) => service.peerIp)).toEqual([
+      "10.22.242.80",
+    ]);
   });
   it("counts blocked samples per recorded rule and returns waiting reviews for listed services", async () => {
     const { database, reads } = fixture();
