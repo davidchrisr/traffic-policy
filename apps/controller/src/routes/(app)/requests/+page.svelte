@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
+  import { SvelteSet } from "svelte/reactivity";
   import { page } from "$app/state";
-  import { Ban, RefreshCw } from "@lucide/svelte";
+  import { Ban, RefreshCw, ChevronDown, ChevronRight } from "@lucide/svelte";
   import type { PageProps } from "./$types";
   import {
     requestNamesSchema,
@@ -9,8 +10,13 @@
     requestsSnapshotSchema,
     type RequestNames,
     type RequestsView,
+    REQUEST_PAGE_SIZE,
+    clearRequestsResultSchema,
+    type RequestIndexEntry,
+    type RequestReference,
   } from "@traffic-policy/contracts/dashboard";
   import { RefreshRunner } from "#lib/refresh-runner.ts";
+  import { RequestIndexRefresh } from "#lib/request-index-refresh.ts";
   import { api } from "#lib/client.ts";
   import { Button } from "#lib/components/ui/button/index.ts";
   import { Badge } from "#lib/components/ui/badge/index.ts";
@@ -39,11 +45,32 @@
   import { Input } from "#lib/components/ui/input/index.ts";
   import { Label } from "#lib/components/ui/label/index.ts";
   import Choice from "#lib/components/Choice.svelte";
+  import { Checkbox } from "#lib/components/ui/checkbox/index.ts";
+  import {
+    requestKey,
+    requestGroups,
+    requestBatches,
+    type RequestGroup,
+    selectRequests,
+    selectionState,
+  } from "#lib/request-selection.ts";
 
   type Request = (typeof data.requests)[number];
 
   // A Request a rule decides; host Requests are decided by registering the host.
   type RuleRequest = Exclude<Request, { kind: "host" }>;
+
+  interface RequestNavigation {
+    view: RequestsView;
+    state: RequestIndexEntry["state"];
+    pages: Readonly<Record<string, number>>;
+    expanded: ReadonlySet<string>;
+  }
+
+  interface RequestRead {
+    snapshot: typeof data;
+    requested: RequestReference[];
+  }
 
   let { data }: PageProps = $props();
 
@@ -57,12 +84,119 @@
   const SUGGESTIONS_TIMEOUT_MS = 10_000;
 
   let model = $state.raw(untrack(() => data)),
-    // The last main-list snapshot, whose Applying and Failed counts stay shown while Dismissed is.
-    main = $state.raw(untrack(() => data)),
-    filter = $state("needs-review"),
+    filter = $state<RequestIndexEntry["state"]>("needs-review"),
     selected = $state<string | null>(null),
     inspectorOpen = $state(false),
     error = $state("");
+
+  let queue = $state.raw<RequestIndexEntry[]>(
+      untrack(() => {
+        if (data.queue === null)
+          throw new Error("The request index is missing");
+
+        return data.queue;
+      }),
+    ),
+    // Main-list counts stay visible while Dismissed has its own index loaded.
+    mainQueue = $state.raw(untrack(() => queue)),
+    checked = $state.raw<Set<string>>(new Set()),
+    groupPages = $state.raw<Record<string, number>>({}),
+    clearOpen = $state(false),
+    clearError = $state(""),
+    clearing = $state(false),
+    clearedMessage = $state(""),
+    expanded = $state.raw<Set<string>>(new SvelteSet());
+
+  function toggleGroup(group: string) {
+    const next = new SvelteSet(expanded);
+
+    if (next.has(group)) next.delete(group);
+    else next.add(group);
+    expanded = next;
+  }
+
+  const groups = $derived.by(() => {
+    const grouped = new Map(
+      requestGroups(queue, filter, groupPages).map((group) => [
+        group.key,
+        group,
+      ]),
+    );
+
+    const definitions = [
+      { key: "hosts", name: "Unregistered hosts" },
+      ...model.instances.map((instance) => ({
+        key: instance.id,
+        name: instance.name,
+      })),
+    ];
+
+    return definitions.flatMap((definition) => {
+      const group = grouped.get(definition.key);
+
+      return group ? [{ ...group, name: definition.name }] : [];
+    });
+  });
+
+  const pageEntries = $derived(
+    groups
+      .filter((group) => expanded.has(group.key))
+      .flatMap((group) => group.pageEntries),
+  );
+
+  const pageKeys = $derived(
+    new Set(pageEntries.map((entry) => requestKey(entry.request))),
+  );
+
+  const selection = $derived(
+    queue.filter(
+      (entry) =>
+        entry.state === "needs-review" &&
+        checked.has(requestKey(entry.request)),
+    ),
+  );
+
+  const selectable = $derived(filter === "needs-review");
+
+  const reviewQueue = $derived(
+    queue.filter((entry) => entry.state === "needs-review"),
+  );
+
+  const reference = (request: Request): RequestReference => [
+    request.kind,
+    request.id,
+    request.firstAt,
+  ];
+
+  function select(entries: RequestIndexEntry[], value: boolean) {
+    checked = selectRequests(checked, entries, value);
+    clearedMessage = "";
+  }
+
+  function selectRow(request: Request, value: boolean) {
+    select(
+      [
+        {
+          request: reference(request),
+          instanceId: request.kind === "host" ? null : request.instanceId,
+          state: "needs-review",
+        },
+      ],
+      value,
+    );
+  }
+
+  function goToPage(group: RequestGroup, next: number) {
+    if (
+      focused &&
+      (focused.kind === "host" ? null : focused.instanceId) === group.instanceId
+    ) {
+      selected = null;
+      inspectorOpen = false;
+    }
+
+    groupPages = { ...groupPages, [group.key]: next };
+  }
 
   let open = $state(false),
     scope = $state<Partial<RuleDraft> | null>(null),
@@ -76,11 +210,6 @@
 
   const ready = $derived(model.view === view);
 
-  // Pending Requests loaded in the main list, without a dismissed host a link adds.
-  const pendingShown = $derived(
-    model.requests.filter((request) => request.state !== "dismissed").length,
-  );
-
   // The draft's peer choices and the address it is for, while deciding a connection Request.
   let peerChoices = $state.raw<RequestPeer[]>([]),
     suggestionsComplete = $state(true),
@@ -88,7 +217,13 @@
     deciding = $state<string | null>(null);
 
   const shown = $derived(
-    ready ? model.requests.filter((request) => request.state === filter) : [],
+    ready
+      ? model.requests.filter(
+          (request) =>
+            request.state === filter &&
+            pageKeys.has(requestKey(reference(request))),
+        )
+      : [],
   );
 
   const stateLabels: Record<(typeof data.requests)[number]["state"], string> = {
@@ -122,14 +257,12 @@
     { value: "dismissed", label: "Dismissed" },
   ] as const;
 
-  // Needs review uses the exact count; the list holds only the newest requests. Dismissed hosts ask
-  // for nothing, so their tab has no count.
+  // Needs review uses the live count; the other counts follow the captured main-list index.
   const counts = $derived({
     "needs-review": model.status.needsReview,
-    applying: main.requests.filter((request) => request.state === "applying")
+    applying: mainQueue.filter((request) => request.state === "applying")
       .length,
-    failed: main.requests.filter((request) => request.state === "failed")
-      .length,
+    failed: mainQueue.filter((request) => request.state === "failed").length,
     dismissed: 0,
   });
 
@@ -216,10 +349,43 @@
   let refreshing = $state(false);
 
   // Installs a snapshot; a selected Request that is not in its view closes the inspector.
-  function install(next: typeof data) {
+  function install(next: typeof data, requested: RequestReference[] = []) {
+    const requestedKeys = new Set(requested.map(requestKey));
+
+    const rows = new Map(
+      next.requests.map((request) => [requestKey(reference(request)), request]),
+    );
+
+    const instances = new Set(next.instances.map((instance) => instance.id));
+
+    queue = (next.queue === null ? queue : next.queue).flatMap((entry) => {
+      const key = requestKey(entry.request);
+      const row = rows.get(key);
+
+      if (
+        (entry.instanceId !== null && !instances.has(entry.instanceId)) ||
+        (requestedKeys.has(key) && !row) ||
+        row?.state === "resolved"
+      )
+        return [];
+
+      return row ? [{ ...entry, state: row.state }] : [entry];
+    });
+
+    checked = new Set(selection.map((entry) => requestKey(entry.request)));
     model = next;
 
-    if (next.view === "main") main = next;
+    if (next.view === "main") mainQueue = queue;
+
+    const clamped = requestGroups(queue, filter, groupPages).filter(
+      (group) => (groupPages[group.key] ?? 0) !== group.page,
+    );
+
+    if (clamped.length)
+      groupPages = {
+        ...groupPages,
+        ...Object.fromEntries(clamped.map((group) => [group.key, group.page])),
+      };
 
     const kept = next.requests.find((request) => request.id === selected);
 
@@ -234,17 +400,35 @@
 
   // A tab that hides the selected Request closes the inspector.
   function choose(tab: (typeof tabs)[number]["value"]) {
+    if (tab === filter) return;
+
     if (focused && focused.state !== tab) {
       selected = null;
       inspectorOpen = false;
     }
 
+    checked = new Set();
+    groupPages = {};
+    clearedMessage = "";
     filter = tab;
   }
 
-  const runner = new RefreshRunner<typeof data>({
-    onValue: (next) => {
-      install(next);
+  const indexRefresh = new RequestIndexRefresh();
+
+  const runner = new RefreshRunner<RequestRead>({
+    onValue: ({ snapshot, requested }) => {
+      install(snapshot, requested);
+
+      if (snapshot.queue !== null) indexRefresh.installed();
+
+      if (snapshot.queue !== null && host !== null && selected === host) {
+        const linked = snapshot.requests.find(
+          (request) => request.kind === "host" && request.clientIp === host,
+        );
+
+        if (linked?.kind === "host") revealHost(linked);
+      }
+
       error = "";
     },
     onError: () => {
@@ -269,39 +453,140 @@
       : null,
   );
 
+  function revealHost(request: Extract<Request, { kind: "host" }>) {
+    filter = request.state;
+    selected = request.id;
+    inspectorOpen = true;
+
+    const hosts = requestGroups(queue, request.state, groupPages).find(
+      (group) => group.key === "hosts",
+    );
+
+    const position = hosts?.entries.findIndex(
+      (entry) => requestKey(entry.request) === requestKey(reference(request)),
+    );
+
+    if (position !== undefined && position >= 0) {
+      const nextPage = Math.floor(position / REQUEST_PAGE_SIZE);
+
+      if ((groupPages.hosts ?? 0) !== nextPage)
+        groupPages = { ...groupPages, hosts: nextPage };
+    }
+
+    if (!expanded.has("hosts"))
+      expanded = new SvelteSet([...expanded, "hosts"]);
+  }
+
   // Loads the selected tab's view.
-  function refresh(supersede = true) {
+  function refresh(
+    supersede = true,
+    reset = false,
+    navigation: RequestNavigation = {
+      view,
+      state: filter,
+      pages: groupPages,
+      expanded,
+    },
+  ) {
+    if (clearing && !reset) return Promise.resolve();
     const query = new URLSearchParams();
 
-    if (view === "dismissed") query.set("view", "dismissed");
+    if (navigation.view === "dismissed") query.set("view", "dismissed");
 
     if (host !== null) query.set("host", host);
+    query.set("indexOnly", "true");
 
     const search = query.toString();
+    const wantedHost = host;
+    const reload = indexRefresh.request(reset || !ready);
+    const currentQueue = queue;
+    const focusedReference = focused ? reference(focused) : null;
 
-    return runner.run(
-      async (signal) =>
-        requestsSnapshotSchema.parse(
+    return runner.run(async (signal) => {
+      let index: RequestIndexEntry[] | null = null;
+      let revision: string | null = null;
+
+      if (reload) {
+        const next = requestsSnapshotSchema.parse(
           await api(
             search ? `requests?${search}` : "requests",
             "GET",
             undefined,
             signal,
           ),
+        );
+
+        if (next.queue === null)
+          throw new Error("The request index is missing");
+        index = next.queue;
+        revision = next.status.desiredRevision;
+      }
+
+      const batches = requestBatches(
+        requestGroups(
+          index === null ? currentQueue : index,
+          navigation.state,
+          navigation.pages,
         ),
-      supersede,
-    );
+        navigation.expanded,
+        focusedReference,
+      );
+
+      const requested = batches.flat();
+
+      const responses: (typeof data)[] = [];
+
+      // Bound concurrent reads when several groups are expanded.
+      for (let start = 0; start < batches.length; start += 8) {
+        responses.push(
+          ...(await Promise.all(
+            batches
+              .slice(start, start + 8)
+              .map(async (requests) =>
+                requestsSnapshotSchema.parse(
+                  await api(
+                    "requests/page",
+                    "POST",
+                    { requests, view: navigation.view, host: wantedHost },
+                    signal,
+                  ),
+                ),
+              ),
+          )),
+        );
+      }
+
+      const next = responses[responses.length - 1]!;
+
+      const expectedRevision =
+        revision === null ? next.status.desiredRevision : revision;
+
+      if (
+        responses.some(
+          (response) => response.status.desiredRevision !== expectedRevision,
+        )
+      )
+        throw new Error("Policy changed during the request read");
+
+      const rows = new Map(
+        responses
+          .flatMap((response) => response.requests)
+          .map((request) => [requestKey(reference(request)), request]),
+      );
+
+      return {
+        snapshot: { ...next, requests: [...rows.values()], queue: index },
+        requested,
+      };
+    }, supersede);
   }
 
-  // Switching between the main list and dismissed hosts loads the selected view at once, or, when
-  // it is already loaded, drops a load still running for the other one. A failed load is retried
-  // by the next poll.
+  // Page and tab changes supersede the previous read. Polls retain the captured page identities.
   $effect(() => {
-    const wanted = view;
+    const navigation = { view, state: filter, pages: groupPages, expanded };
 
     untrack(() => {
-      if (model.view === wanted) runner.cancel();
-      else void refresh();
+      void refresh(true, model.view !== navigation.view, navigation);
     });
   });
 
@@ -320,10 +605,8 @@
         (request) => request.kind === "host" && request.clientIp === host,
       );
 
-      if (linked) {
-        filter = linked.state;
-        selected = linked.id;
-        inspectorOpen = true;
+      if (linked?.kind === "host") {
+        revealHost(linked);
       } else if (host !== null) {
         // The linked host has no Request; keep no other Request open in its place.
         selected = null;
@@ -331,7 +614,7 @@
       }
 
       // A load holds the main list; with Dismissed selected, load that view instead.
-      if (model.view !== view) void refresh();
+      void refresh(true, model.view !== view);
     });
   });
 
@@ -516,7 +799,7 @@
         },
       );
       registering = null;
-      await refresh();
+      await refresh(true, true);
     } catch (failure) {
       registerError =
         failure instanceof Error
@@ -553,6 +836,34 @@
     }
   }
 
+  async function clearSelected() {
+    if (clearing || !selection.length) return;
+    const requests = selection.map((entry) => entry.request);
+    clearing = true;
+    clearError = "";
+    // A failed response can follow a committed clear; rebuild the index on the next read.
+    indexRefresh.request(true);
+    runner.cancel();
+
+    try {
+      const result = clearRequestsResultSchema.parse(
+        await api("requests/clear", "POST", { requests }),
+      );
+
+      checked = new Set();
+      clearOpen = false;
+      clearedMessage = `Cleared ${result.cleared.toLocaleString()} ${result.cleared === 1 ? "request" : "requests"}.${result.skipped ? ` ${result.skipped.toLocaleString()} ${result.skipped === 1 ? "request had changed or was" : "requests had changed or were"} already removed.` : ""}`;
+      await refresh(true, true);
+    } catch (failure) {
+      clearError =
+        failure instanceof Error
+          ? failure.message
+          : "Requests could not be cleared.";
+    } finally {
+      clearing = false;
+    }
+  }
+
   // Opens the rule with the request's exact address added to its networks.
   function allowThrough(rule: Rule, address: string) {
     // A pending decision would replace this edit when its names arrive.
@@ -585,12 +896,12 @@
       size="icon"
       aria-label="Refresh requests"
       disabled={refreshing}
-      onclick={() => refresh()}><RefreshCw size={16} /></Button
+      onclick={() => refresh(true, true)}><RefreshCw size={16} /></Button
     >
   </div>
 </header>
 <div class="split-view">
-  <section class="page-content">
+  <section class="page-content" aria-busy={refreshing}>
     <div class="control-row mb-4">
       {#each tabs as item (item.value)}<Button
           variant={filter === item.value ? "selected" : "ghost"}
@@ -603,6 +914,9 @@
         >{/each}
     </div>
     {#if error}<p class="field-error" role="alert">{error}</p>{/if}
+    {#if clearedMessage}<p class="field-help mb-4" role="status">
+        {clearedMessage}
+      </p>{/if}
     {#if deciding}<p class="muted text-sm" role="status">
         Loading DNS names…
       </p>{/if}
@@ -630,112 +944,218 @@
           ? "wasn't"
           : "weren't"} recorded.
       </p>{/if}
-    {#if view === "main" && ready && model.retention.pending > pendingShown}<p
-        class="field-help muted mb-4"
+    {#if ready && selectable && reviewQueue.length}<div
+        class="control-row sticky top-0 z-10 mb-4 bg-background py-2"
+        role="region"
+        aria-label="Selected requests"
       >
-        Showing the newest {pendingShown} of {model.retention.pending.toLocaleString()}
-        pending requests.
-      </p>{/if}
-    {#if view === "dismissed" && shown.length >= 500}<p
-        class="field-help muted mb-4"
-      >
-        Showing the 500 most recently dropped dismissed hosts.
-      </p>{/if}
-    {#if shown.some((request) => request.kind === "host")}<section class="mb-4">
-        <h2 class="section-title mb-2">Unregistered hosts</h2>
-        {#each shown.filter((request) => request.kind === "host") as request (request.id)}<div
-            class="list-row"
-            data-selected={selected === request.id}
-          >
+        <span class="text-sm numeric"
+          >{selection.length.toLocaleString()} selected</span
+        >
+        <Button
+          variant="ghost"
+          size="sm"
+          disabled={clearing || selection.length === reviewQueue.length}
+          onclick={() => select(reviewQueue, true)}
+          >Select all {reviewQueue.length.toLocaleString()} requests</Button
+        >
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={clearing || !selection.length}
+          onclick={() => {
+            clearError = "";
+            clearOpen = true;
+          }}>Clear selected</Button
+        >
+        {#if selection.length}<Button
+            variant="ghost"
+            size="sm"
+            disabled={clearing}
+            onclick={() => {
+              checked = new Set();
+            }}>Deselect all</Button
+          >{/if}
+      </div>{/if}
+    {#if selectable && model.status.needsReview > reviewQueue.length}<Button
+        variant="ghost"
+        size="sm"
+        disabled={clearing || refreshing}
+        onclick={() => refresh(true, true)}
+        >New requests available · Refresh</Button
+      >{/if}
+    {#each groups as group (group.key)}
+      {@const groupSelection = selectionState(checked, group.entries)}
+      <section class="mb-4" aria-label={group.name}>
+        <div class="control-row mb-2">
+          {#if selectable}<Checkbox
+              aria-label={`Select all ${group.entries.length.toLocaleString()} requests for ${group.name}`}
+              checked={groupSelection.checked}
+              indeterminate={groupSelection.indeterminate}
+              disabled={clearing}
+              onCheckedChange={(value) => select(group.entries, value)}
+            />{/if}
+          <h2 class="section-title">
             <button
-              class="min-w-0 flex-1 text-left"
-              onclick={() => {
-                selected = request.id;
-                inspectorOpen = true;
-              }}
-              ><span class="block break-all font-mono">{request.clientIp}</span
-              ><span class="muted text-xs"
-                >{request.attempts} dropped {request.attempts === "1"
-                  ? "packet"
-                  : "packets"}, sampled{#if request.names[0]}{separator}{request
-                    .names[0].name}{/if}</span
+              class="inline-flex items-center gap-2 text-left"
+              aria-expanded={expanded.has(group.key)}
+              onclick={() => toggleGroup(group.key)}
+              >{#if expanded.has(group.key)}<ChevronDown
+                  size={16}
+                />{:else}<ChevronRight size={16} />{/if}{group.name}<span
+                class="muted text-sm font-normal numeric"
+                >{group.entries.length.toLocaleString()}
+                {group.entries.length === 1 ? "request" : "requests"}</span
               ></button
-            ><Button
+            >
+          </h2>
+          {#if groupSelection.count}<span class="muted text-sm numeric"
+              >{groupSelection.count.toLocaleString()} selected</span
+            >{/if}
+        </div>
+        {#if expanded.has(group.key)}
+          {@const pageSelection = selectionState(checked, group.pageEntries)}
+          {@const groupRows = shown.filter(
+            (request) =>
+              (request.kind === "host" ? null : request.instanceId) ===
+              group.instanceId,
+          )}
+          <div class="control-row mb-2">
+            {#if selectable}<Checkbox
+                id={`requests-page-${group.key}`}
+                aria-label={`Select this page for ${group.name}`}
+                checked={pageSelection.checked}
+                indeterminate={pageSelection.indeterminate}
+                disabled={clearing}
+                onCheckedChange={(value) => select(group.pageEntries, value)}
+              /><Label for={`requests-page-${group.key}`}
+                >Select this page</Label
+              >{/if}
+            <span class="muted text-sm numeric"
+              >{group.page * REQUEST_PAGE_SIZE + 1}–{Math.min(
+                (group.page + 1) * REQUEST_PAGE_SIZE,
+                group.entries.length,
+              )} of {group.entries.length.toLocaleString()}</span
+            >
+            <Button
               variant="ghost"
               size="sm"
-              disabled={reviewing === request.clientIp}
-              onclick={() =>
-                review(
-                  request.clientIp,
-                  request.state === "needs-review" ? "dismiss" : "restore",
-                )}
-              >{request.state === "needs-review"
-                ? "Dismiss"
-                : "Restore"}</Button
-            ><Button
-              variant="outline"
-              size="sm"
-              onclick={() => register(request.clientIp)}>Register</Button
+              aria-label={`Previous page for ${group.name}`}
+              disabled={group.page === 0 || clearing}
+              onclick={() => goToPage(group, group.page - 1)}>Previous</Button
             >
-          </div>{/each}
-      </section>{/if}
-    {#each model.instances as instance (instance.id)}<section class="mb-4">
-        {#if shown.some((request) => request.kind !== "host" && request.instanceId === instance.id)}<h2
-            class="section-title mb-2"
-          >
-            {instance.name}
-          </h2>{/if}
-        {#each shown.filter((request): request is RuleRequest => request.kind !== "host" && request.instanceId === instance.id) as request (request.id)}{@const sampled =
-            request.kind === "dns"
-              ? `${request.attempts} denied DNS ${request.attempts === "1" ? "lookup" : "lookups"}`
-              : `${request.attempts} blocked ${request.attempts === "1" ? "packet" : "packets"}, sampled`}
-          {@const destination =
-            request.kind === "dns" ? request.question : request.peerIp}
-          {@const service =
-            request.kind === "dns"
-              ? request.queryType
-              : serviceLabel(request.protocol, request.port)}
-          <div class="list-row" data-selected={selected === request.id}>
-            <button
-              class="min-w-0 flex-1 text-left"
-              onclick={() => {
-                selected = request.id;
-                inspectorOpen = true;
-              }}
-              ><span class="block wrap-anywhere"
-                ><DottedName
-                  value={destination}
-                />{#if request.kind === "dns" && request.question === "."}<span
-                    class="muted font-sans text-xs">{rootLabel}</span
-                  >{/if}</span
-              ><span class="rule-label muted text-xs"
-                ><DirectionIcon
-                  direction={request.kind === "dns"
-                    ? "outgoing"
-                    : request.direction}
-                /><span>{service}</span><span
-                  class="inline-flex items-center gap-1"
-                  title={sampled}
-                  ><Ban
-                    size={13}
-                    class="text-destructive"
-                    aria-hidden="true"
-                  /><span aria-hidden="true">{request.attempts}</span><span
-                    class="sr-only">{sampled}</span
-                  ></span
-                ></span
-              ></button
-            ><RuleDecision
-              state={decisions[request.state].state}
-              scope={`${destination} ${service}`}
-              description={decisions[request.state].description}
-              onallow={() => decide(request, "allow")}
-              onblock={() => decide(request, "block")}
-            />
-          </div>{/each}
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-label={`Next page for ${group.name}`}
+              disabled={group.page + 1 >= group.pageCount || clearing}
+              onclick={() => goToPage(group, group.page + 1)}>Next</Button
+            >
+          </div>
+          {#if !groupRows.length}<p class="muted text-sm" role="status">
+              {refreshing ? "Loading…" : "No requests on this page."}
+            </p>{/if}
+          {#if group.instanceId === null}
+            {#each groupRows.filter((request) => request.kind === "host") as request (request.id)}<div
+                class="list-row"
+                data-selected={selected === request.id}
+              >
+                {#if selectable}<Checkbox
+                    aria-label={`Select host ${request.clientIp}`}
+                    checked={checked.has(requestKey(reference(request)))}
+                    disabled={clearing}
+                    onCheckedChange={(value) => selectRow(request, value)}
+                  />{/if}
+                <button
+                  class="min-w-0 flex-1 text-left"
+                  onclick={() => {
+                    selected = request.id;
+                    inspectorOpen = true;
+                  }}
+                  ><span class="block break-all font-mono"
+                    >{request.clientIp}</span
+                  ><span class="muted text-xs"
+                    >{request.attempts} dropped {request.attempts === "1"
+                      ? "packet"
+                      : "packets"}, sampled{#if request.names[0]}{separator}{request
+                        .names[0].name}{/if}</span
+                  ></button
+                ><Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={reviewing === request.clientIp}
+                  onclick={() =>
+                    review(
+                      request.clientIp,
+                      request.state === "needs-review" ? "dismiss" : "restore",
+                    )}
+                  >{request.state === "needs-review"
+                    ? "Dismiss"
+                    : "Restore"}</Button
+                ><Button
+                  variant="outline"
+                  size="sm"
+                  onclick={() => register(request.clientIp)}>Register</Button
+                >
+              </div>{/each}
+          {:else}
+            {#each groupRows.filter((request): request is RuleRequest => request.kind !== "host") as request (request.id)}{@const sampled =
+                request.kind === "dns"
+                  ? `${request.attempts} denied DNS ${request.attempts === "1" ? "lookup" : "lookups"}`
+                  : `${request.attempts} blocked ${request.attempts === "1" ? "packet" : "packets"}, sampled`}
+              {@const destination =
+                request.kind === "dns" ? request.question : request.peerIp}
+              {@const service =
+                request.kind === "dns"
+                  ? request.queryType
+                  : serviceLabel(request.protocol, request.port)}
+              <div class="list-row" data-selected={selected === request.id}>
+                {#if selectable}<Checkbox
+                    aria-label={`Select ${destination} ${service}`}
+                    checked={checked.has(requestKey(reference(request)))}
+                    disabled={clearing}
+                    onCheckedChange={(value) => selectRow(request, value)}
+                  />{/if}
+                <button
+                  class="min-w-0 flex-1 text-left"
+                  onclick={() => {
+                    selected = request.id;
+                    inspectorOpen = true;
+                  }}
+                  ><span class="block wrap-anywhere"
+                    ><DottedName
+                      value={destination}
+                    />{#if request.kind === "dns" && request.question === "."}<span
+                        class="muted font-sans text-xs">{rootLabel}</span
+                      >{/if}</span
+                  ><span class="rule-label muted text-xs"
+                    ><DirectionIcon
+                      direction={request.kind === "dns"
+                        ? "outgoing"
+                        : request.direction}
+                    /><span>{service}</span><span
+                      class="inline-flex items-center gap-1"
+                      title={sampled}
+                      ><Ban
+                        size={13}
+                        class="text-destructive"
+                        aria-hidden="true"
+                      /><span aria-hidden="true">{request.attempts}</span><span
+                        class="sr-only">{sampled}</span
+                      ></span
+                    ></span
+                  ></button
+                ><RuleDecision
+                  state={decisions[request.state].state}
+                  scope={`${destination} ${service}`}
+                  description={decisions[request.state].description}
+                  onallow={() => decide(request, "allow")}
+                  onblock={() => decide(request, "block")}
+                />
+              </div>{/each}{/if}{/if}
       </section>{/each}
-    {#if !shown.length}<div class="empty-state">
-        {ready ? "No requests in this view." : "Loading…"}
+    {#if !groups.length}<div class="empty-state">
+        {ready && !refreshing ? "No requests in this view." : "Loading…"}
       </div>{/if}
   </section>
   <InspectorPanel label="Request inspector" bind:open={inspectorOpen}>
@@ -884,6 +1304,36 @@
       </div>{:else}<p class="muted">Select a request.</p>{/if}
   </InspectorPanel>
 </div>
+<Dialog.Root bind:open={clearOpen}>
+  <Dialog.Content>
+    <Dialog.Header>
+      <Dialog.Title
+        >Clear {selection.length.toLocaleString()}
+        {selection.length === 1 ? "request" : "requests"}?</Dialog.Title
+      >
+      <Dialog.Description
+        >Traffic stays blocked, and later attempts can create new requests.</Dialog.Description
+      >
+    </Dialog.Header>
+    {#if clearError}<p class="field-error" role="alert">{clearError}</p>{/if}
+    <Dialog.Footer>
+      <Button
+        variant="ghost"
+        disabled={clearing}
+        onclick={() => {
+          clearOpen = false;
+        }}>Cancel</Button
+      >
+      <Button
+        variant="destructive"
+        disabled={clearing || !selection.length}
+        onclick={clearSelected}
+        >{clearing ? "Clearing…" : "Clear selected"}</Button
+      >
+    </Dialog.Footer>
+  </Dialog.Content>
+</Dialog.Root>
+
 <Dialog.Root
   open={registering !== null}
   onOpenChange={(value) => {
@@ -973,5 +1423,5 @@
   ruleSets={model.ruleSets}
   rules={model.rules}
   revision={model.status.desiredRevision}
-  onSaved={() => refresh()}
+  onSaved={() => refresh(true, true)}
 />

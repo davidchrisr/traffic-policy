@@ -15,6 +15,7 @@ import {
 import { ControllerStore, type AuditClient } from "./store.ts";
 import { controllerConfig } from "./config.ts";
 import { ServiceError } from "@traffic-policy/core/io";
+import { clearRequestsSchema } from "@traffic-policy/contracts/dashboard";
 import {
   assertNotSettingsCatchAll,
   catchAllInputSchema,
@@ -338,6 +339,14 @@ export function saveSettings(requester: Requester, raw: unknown) {
 export function dismissHostRequest(requester: Requester, address: string) {
   requireAdmin(requester.actor);
   store().dismissHostRequest(ipSchema.parse(address), requester.client);
+}
+
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- The authorized service validates the selection from the browser.
+export function clearRequests(requester: Requester, raw: unknown) {
+  requireAdmin(requester.actor);
+  const input = clearRequestsSchema.parse(raw);
+
+  return store().clearRequests(input.requests, requester.client);
 }
 
 export function restoreHostRequest(requester: Requester, address: string) {

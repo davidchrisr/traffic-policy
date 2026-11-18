@@ -366,10 +366,55 @@ export const requestsViewSchema = z.enum(["main", "dismissed"]);
 
 export type RequestsView = z.infer<typeof requestsViewSchema>;
 
+export const REQUEST_PAGE_SIZE = 100;
+
+// Compact enough for the whole bounded queue to fit the mutation body limit. The first
+// observation distinguishes a scope that was cleared and subsequently appeared again.
+export const requestReferenceSchema = z.tuple([
+  z.enum(["connection", "dns", "host"]),
+  z.string().min(1).max(64),
+  instantSchema,
+]);
+
+export type RequestReference = z.infer<typeof requestReferenceSchema>;
+
+export const requestIndexEntrySchema = z
+  .object({
+    request: requestReferenceSchema,
+    instanceId: z.string().uuid().nullable(),
+    state: z.enum(["needs-review", "applying", "failed", "dismissed"]),
+  })
+  .strict();
+
+export type RequestIndexEntry = z.infer<typeof requestIndexEntrySchema>;
+
+export const requestPageSchema = z
+  .object({
+    requests: z.array(requestReferenceSchema).max(REQUEST_PAGE_SIZE),
+    view: requestsViewSchema,
+    host: ipSchema.nullable(),
+  })
+  .strict();
+
+export const clearRequestsSchema = z
+  .object({
+    requests: z.array(requestReferenceSchema).min(1).max(20_000),
+  })
+  .strict();
+
+export const clearRequestsResultSchema = z
+  .object({
+    cleared: z.number().int().min(0),
+    skipped: z.number().int().min(0),
+  })
+  .strict();
+
 export const requestsSnapshotSchema = z
   .object({
     view: requestsViewSchema,
     requests: z.array(reviewRequestSchema),
+    // A new ordered index on explicit refresh; page reads keep the browser's existing index.
+    queue: z.array(requestIndexEntrySchema).nullable(),
     // Current rules, so the rule editor can warn when another rule overrides a new one.
     rules: z.array(ruleSchema),
     ruleSets: z.array(ruleSetSchema),

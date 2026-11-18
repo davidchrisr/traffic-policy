@@ -86,6 +86,186 @@ async function database() {
 }
 
 describe("controller contracts and persistence", () => {
+  it("pages and clears a captured queue beyond 500 while preserving changed states and later arrivals", async () => {
+    const store = await database();
+    const sql = new DatabaseSync(store.path);
+    const firstAt = "2026-10-01T00:00:00.000Z";
+    const instanceId = randomUUID();
+    const ruleId = store.desired().rules[0]!.id;
+
+    const insert = sql.prepare(
+      "INSERT INTO requests VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+    );
+
+    try {
+      sql.exec("BEGIN");
+
+      for (let index = 0; index < 1120; index++)
+        insert.run(
+          `scope-${String(index).padStart(4, "0")}`,
+          instanceId,
+          "outgoing",
+          "192.0.2.1",
+          6,
+          index,
+          "1",
+          firstAt,
+          firstAt,
+          ruleId,
+          "needs-review",
+          "[]",
+        );
+      sql
+        .prepare("INSERT INTO dns_requests VALUES(?,?,?,?,?,?,?,?,?,?)")
+        .run(
+          "dns",
+          instanceId,
+          "api.example.test",
+          "A",
+          "1",
+          firstAt,
+          firstAt,
+          null,
+          "needs-review",
+          "[]",
+        );
+      sql
+        .prepare("INSERT INTO host_requests VALUES(?,?,?,?,?,?,?)")
+        .run("192.0.2.20", "1", firstAt, firstAt, "[]", "[]", null);
+      sql
+        .prepare("INSERT INTO host_requests VALUES(?,?,?,?,?,?,?)")
+        .run("192.0.2.21", "1", firstAt, firstAt, "[]", "[]", firstAt);
+      sql.exec("COMMIT");
+      const snapshot = store.requests();
+      const queue = snapshot.queue!;
+      expect(snapshot.requests).toHaveLength(100);
+      expect(queue).toHaveLength(1122);
+      expect(snapshot.retention.pending).toBe(1122);
+      const collapsed = store.requests(null, "main", []);
+
+      expect(collapsed.requests).toEqual([]);
+      expect(collapsed.status.needsReview).toBe(1122);
+      expect(collapsed.retention.pending).toBe(1122);
+      const references = queue.slice(100, 200).map((entry) => entry.request);
+      const originalPage = store.requests(null, "main", references);
+      expect(originalPage.queue).toBeNull();
+      expect(originalPage.requests.map((row) => row.id)).toEqual(
+        references.map((row) => row[1]),
+      );
+
+      // Repeated attempts change lastAt, but the captured page still has the same order.
+      sql
+        .prepare(
+          "UPDATE requests SET last_at='2026-10-03T00:00:00.000Z',attempts='2' WHERE id=?",
+        )
+        .run(references[99]![1]);
+      insert.run(
+        "new-arrival",
+        instanceId,
+        "outgoing",
+        "192.0.2.1",
+        6,
+        2000,
+        "1",
+        firstAt,
+        firstAt,
+        ruleId,
+        "needs-review",
+        "[]",
+      );
+      expect(
+        store.requests(null, "main", references).requests.map((row) => row.id),
+      ).toEqual(references.map((row) => row[1]));
+
+      sql
+        .prepare("UPDATE requests SET state='applying' WHERE id='scope-0000'")
+        .run();
+      sql
+        .prepare("UPDATE requests SET state='failed' WHERE id='scope-0001'")
+        .run();
+      sql
+        .prepare(
+          "UPDATE requests SET first_at='2026-10-02T00:00:00.000Z' WHERE id='scope-0002'",
+        )
+        .run();
+      const revision = store.desired().revision;
+
+      const result = store.clearRequests(
+        queue.map((entry) => entry.request),
+        { address: "192.0.2.10", agent: "test" },
+      );
+
+      expect(result).toEqual({ cleared: 1119, skipped: 3 });
+      expect(store.desired().revision).toBe(revision);
+      expect(
+        sql
+          .prepare("SELECT id FROM requests ORDER BY id")
+          .all()
+          .map((row) => row.id),
+      ).toEqual(["new-arrival", "scope-0000", "scope-0001", "scope-0002"]);
+      expect(
+        sql.prepare("SELECT COUNT(*) AS count FROM dns_requests").get()!.count,
+      ).toBe(0);
+      expect(store.requests(null, "dismissed").requests).toHaveLength(1);
+      expect(store.resources().requestsUsedBytes).toBe(String(5 * 512));
+      expect(store.history().audit[0]).toMatchObject({
+        action: "requests-cleared",
+        client: { address: "192.0.2.10" },
+      });
+      expect(JSON.parse(store.history().audit[0]!.details)).toMatchObject({
+        ...result,
+        counts: { connection: 1117, dns: 1, host: 1 },
+      });
+      // Clearing removes observations, not permissions or suppression: the same scope can recur.
+      insert.run(
+        "scope-0003",
+        instanceId,
+        "outgoing",
+        "192.0.2.1",
+        6,
+        3,
+        "1",
+        "2026-10-04T00:00:00.000Z",
+        "2026-10-04T00:00:00.000Z",
+        ruleId,
+        "needs-review",
+        "[]",
+      );
+      const stale = queue.find((entry) => entry.request[1] === "scope-0003")!;
+      expect(store.clearRequests([stale.request, stale.request])).toEqual({
+        cleared: 0,
+        skipped: 1,
+      });
+      expect(store.status().needsReview).toBe(3);
+    } finally {
+      sql.close();
+      store.close();
+    }
+  });
+
+  it("rolls back bulk clearing and its accounting when the audit write fails", async () => {
+    const store = await database();
+    const sql = new DatabaseSync(store.path);
+
+    try {
+      const at = "2026-10-01T00:00:00.000Z";
+      sql
+        .prepare("INSERT INTO host_requests VALUES(?,?,?,?,?,?,?)")
+        .run("192.0.2.20", "1", at, at, "[]", "[]", null);
+      const queue = store.requests().queue!;
+      sql.exec(
+        "CREATE TRIGGER fail_clear_audit BEFORE INSERT ON audit WHEN NEW.action='requests-cleared' BEGIN SELECT RAISE(ABORT,'forced audit failure'); END",
+      );
+      expect(() =>
+        store.clearRequests(queue.map((entry) => entry.request)),
+      ).toThrow("forced audit failure");
+      expect(store.requests().queue).toEqual(queue);
+      expect(store.resources().requestsUsedBytes).toBe("512");
+    } finally {
+      sql.close();
+      store.close();
+    }
+  });
   it("persists denied DNS scopes, deduplicates replay, and resolves them only after current policy confirmation", async () => {
     const store = await database();
     const instanceId = randomUUID();
@@ -3472,7 +3652,8 @@ describe("subnet instances and unregistered hosts", () => {
         { kind: "host", clientIp: "10.30.0.1", state: "needs-review" },
       ]);
       // A host already among the newest Requests is not listed twice.
-      expect(store.requests("10.31.1.243").requests).toHaveLength(500);
+      expect(store.requests("10.31.1.243").requests).toHaveLength(100);
+      expect(store.requests().queue).toHaveLength(501);
     } finally {
       store.close();
     }

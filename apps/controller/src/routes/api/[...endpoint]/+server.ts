@@ -8,6 +8,7 @@ import {
 import {
   monitorSelectionSchema,
   requestsViewSchema,
+  requestPageSchema,
 } from "@traffic-policy/contracts/dashboard";
 import { removeInstance } from "#lib/server/services.ts";
 import { apiError, requestBody } from "#lib/server/api.ts";
@@ -16,6 +17,7 @@ import {
   deleteRule,
   deleteRuleSet,
   dismissHostRequest,
+  clearRequests,
   restoreHostRequest,
   expectedRevisionSchema,
   saveInstance,
@@ -293,7 +295,26 @@ const handle: RequestHandler = async (event) => {
           requestsViewSchema.parse(
             event.url.searchParams.get("view") ?? "main",
           ),
+          z
+            .enum(["true", "false"])
+            .parse(event.url.searchParams.get("indexOnly") ?? "false") ===
+            "true"
+            ? "index"
+            : null,
         ),
+      );
+
+    if (path === "requests/page" && method === "POST") {
+      const input = requestPageSchema.parse(await requestBody(event.request));
+
+      return Response.json(
+        store().requests(input.host, input.view, input.requests),
+      );
+    }
+
+    if (path === "requests/clear" && method === "POST")
+      return Response.json(
+        clearRequests(event.locals, await requestBody(event.request)),
       );
 
     const dismiss = path?.match(/^requests\/hosts\/([^/]+)\/dismiss$/)?.[1];

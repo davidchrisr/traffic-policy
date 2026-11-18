@@ -6,6 +6,7 @@ import type { Settings } from "@traffic-policy/contracts";
 import { ControllerStore } from "./store.ts";
 import {
   createRuleSet,
+  clearRequests,
   deleteRuleSet,
   removeInstance,
   saveInstance,
@@ -78,6 +79,15 @@ afterAll(() => {
 });
 
 describe("instance mutations", () => {
+  it("authorizes and validates bulk request clearing before accessing the store", () => {
+    expect(() =>
+      clearRequests({ actor: null, client: null }, { requests: [] }),
+    ).toThrow(expect.objectContaining({ code: "authentication_required" }));
+    expect(() => clearRequests(admin, { requests: [] })).toThrow();
+    expect(() =>
+      clearRequests(admin, { requests: [["unknown", "id", "invalid"]] }),
+    ).toThrow();
+  });
   it("assigns a created instance's identity and refuses a replayed create", () => {
     const revision = store().desired().revision;
 

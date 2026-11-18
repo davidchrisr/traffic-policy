@@ -727,7 +727,7 @@ at the gateway's DNS listener, which it reaches directly or through forwarding
 the operator configured, list up to eight names it looked up from a minute
 before their first sample to their last; these are the host's lookups in that
 span, not a pairing of names with drops. The Requests page loads a linked host's
-Request even when it is older than the newest 500 Requests it lists.
+Request even when it is outside the current page.
 
 The controller retains pending requests in separate pools: 5,000 connection
 scopes, 5,000 DNS scopes, at most 500 of them per instance, and 10,000 host
@@ -1065,6 +1065,39 @@ explicit High priority choice when it would change the result. Monitor actions
 edit an exactly matching scope; otherwise they create a draft. Instance actions
 use both directions, name actions use outgoing, and destination actions follow
 measured services. A child action cannot silently edit a broad parent rule.
+
+Requests group by instance, with a separate unregistered-host group, within each
+state. Every matching group heading shows its total and selected counts. Groups
+start collapsed; expanding one loads its own page of up to 100 requests. Each
+group keeps its page independently, and collapsing one preserves its page and
+selection without hiding another group's heading. Page controls inside an
+expanded group select only that page. The heading checkbox selects every request
+in the group across pages, and the global toolbar selects the entire review
+queue.
+
+An explicit refresh captures an ordered index of the bounded queue; paging and
+polling read those identities, so new arrivals and repeated attempts cannot
+reorder the review. Refresh includes new arrivals without selecting them. The
+Requests UI loads only the index and linked host on initialization or a full
+refresh. A cancelled or failed full-index read stays pending until a complete
+index is installed; navigation and subsequent polls retain that intent.
+Selection survives page changes. Polling reads the expanded pages, with at most
+eight concurrent page requests, and keeps an inspected request current even when
+its group is collapsed. A linked host opens its own group and page. Applying,
+Failed, and Dismissed views have no bulk selection.
+
+Page reads join captured references to each request kind's primary key before
+combining kinds, preserving input order and first-observation checks without
+scanning the entire retained queue for each expanded group. An empty page read
+refreshes only the policy, status, and linked host.
+
+Clear selected confirms the selected count and removes only those requests that
+still need review, in one audited transaction. The request kind, ID, and first
+observation identify each selected scope; a recreated scope with a different
+first observation is skipped. Clearing preserves rules, historical evidence, and
+host dismissals. Later blocked attempts can raise new requests. The result
+reports cleared and skipped counts. Clearing is separate from dismissing a host,
+which suppresses its review until restored or registered.
 
 Requests use the same editor. Connection requests retain the recorded instance,
 direction, protocol, and service port. For outgoing connection requests,

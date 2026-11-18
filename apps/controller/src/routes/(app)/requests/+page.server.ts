@@ -10,5 +10,5 @@ export const load: PageServerLoad = ({ url }) => {
 
   if (!host.success) error(400, "The host is not an IP address");
 
-  return store().requests(host.data);
+  return store().requests(host.data, "main", "index");
 };

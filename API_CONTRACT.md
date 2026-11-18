@@ -38,6 +38,8 @@ restrict origins to loopback or private IPv4 addresses. Deployment uses HTTPS.
 | `/api/requests`                        | GET         | Sampled catch-all denials and review state |
 | `/api/requests/:id/names`              | GET         | Names seen for a request's address         |
 | `/api/requests/:id/suggestions`        | GET         | Hostnames for a connection request's rule  |
+| `/api/requests/page`                   | POST        | Read a captured page of request identities |
+| `/api/requests/clear`                  | POST        | Clear selected requests needing review     |
 | `/api/requests/hosts/:address/dismiss` | POST        | Stop a host Request asking for review      |
 | `/api/requests/hosts/:address/restore` | POST        | Ask for review of a dismissed host again   |
 | `/api/history`                         | GET         | Retained audit, observations, health       |
@@ -122,17 +124,38 @@ hosts, dismissing returns 409 `dismissed_hosts_full`. Dismissing returns 404
 Restoring a dismissed host Request asks for its review again and audits it, or
 returns 404 `request_not_found` when the address has no dismissed host Request.
 States are `needs-review`, `applying`, `failed`, and `resolved`. `requests`
-lists one `view`: by default `main`, the newest 500 by `lastAt` except dismissed
-hosts, or with `view=dismissed` the newest 500 dismissed hosts; another `view`
-returns 400. An optional `host` address adds the host Request at that address
-when the view does not list it, and an invalid one returns 400. `retention`
+lists one `view`: by default `main`, except dismissed hosts, or with
+`view=dismissed`, dismissed hosts only; another `view` returns 400. The response
+includes the first 100 requests and `queue`, the complete bounded identity index
+ordered by `lastAt`, ID, and kind descending. Each index entry has `request`,
+the compact tuple `[kind, id, firstAt]`, `instanceId`, null for hosts, and
+`state`. An optional `host` address adds the host Request at that address when
+the view does not list it, and an invalid one returns 400. `indexOnly=true`
+omits the first page while retaining the complete `queue` and any linked host;
+the default is `false`, and other `indexOnly` values return 400. `retention`
 reports `pending`, which excludes dismissed hosts, the combined `limit` of the
 connection, DNS, and host pools, `discarded` and `lastDiscardedAt` for scopes
 removed at a pool limit, and `dnsOmitted` and `lastDnsOmittedAt` for denied
 lookups the gateway counted without recording each one. Requests and Monitor
 reads include the settings' `localNetworks`, so the dashboard evaluates hostname
-and domain rules only where they would admit an address as a DNS answer. A
-request's names list up to 20 hostnames, newest first, from DNS answers its
+and domain rules only where they would admit an address as a DNS answer.
+
+`POST /api/requests/page` accepts `{ requests, view, host }`, with at most 100
+identity tuples. It returns matching requests in the submitted order and the
+same snapshot fields, with `queue: null`. Missing or recreated requests are
+omitted. The optional linked host is still included. Page reads do not change
+requests or policy.
+
+`POST /api/requests/clear` accepts `{ requests }`, with 1–20,000 identity
+tuples, and requires Admin authentication. It atomically removes only matching
+`needs-review` connection, DNS, and undismissed host requests. Applying, Failed,
+Dismissed, missing, and changed identities are skipped. Duplicate tuples count
+once. The response is `{ cleared, skipped }`, and a `requests-cleared` audit
+entry records those counts, counts by kind, and the requesting client. Clearing
+preserves policy and historical observations; later attempts can create requests
+again.
+
+A request's names list up to 20 hostnames, newest first, from DNS answers its
 instance received that contained the address (`dns`) and TLS or HTTP names on
 its connections to the address (`tls`, `http`), each with `lastSeenAt`; an
 unknown request returns 404. A connection request's suggestions list up to 20

@@ -14,6 +14,8 @@ import {
   type DashboardStatus,
   type MonitorSelection,
   type RequestsView,
+  REQUEST_PAGE_SIZE,
+  type RequestReference,
 } from "@traffic-policy/contracts/dashboard";
 import { describeRule } from "@traffic-policy/core";
 import { gatewayServices } from "../rule-state.ts";
@@ -36,6 +38,29 @@ const UNREGISTERED_DROP_GROUPS = 50;
 // The most events, of any instance, read in one slice of an event summary. A recent summary reads
 // one slice; a whole-period scan reads slice after slice and lets other requests run between them.
 const EVENT_SCAN_SLICE = 100000;
+
+const requestRowsSql =
+  "SELECT id,'connection' AS kind,instance_id,direction,peer_ip,protocol,port,NULL AS question,NULL AS query_type,attempts,first_at,last_at,rule_id,state,clients,NULL AS destinations,NULL AS names,julianday(last_at) AS time FROM requests UNION ALL SELECT id,'dns',instance_id,NULL,NULL,NULL,NULL,question,query_type,attempts,first_at,last_at,rule_id,state,clients,NULL,NULL,julianday(last_at) FROM dns_requests UNION ALL SELECT client_ip,'host',NULL,NULL,client_ip,NULL,NULL,NULL,NULL,attempts,first_at,last_at,NULL,CASE WHEN dismissed_at IS NULL THEN 'needs-review' ELSE 'dismissed' END,NULL,destinations,names,julianday(last_at) FROM host_requests";
+
+// Join each captured identity to its own primary key before combining kinds. Joining the
+// full queue's UNION to json_each instead scans every retained request for each page.
+const requestPageRowsSql = `
+  SELECT r.id,'connection' AS kind,r.instance_id,r.direction,r.peer_ip,r.protocol,r.port,
+    NULL AS question,NULL AS query_type,r.attempts,r.first_at,r.last_at,r.rule_id,r.state,
+    r.clients,NULL AS destinations,NULL AS names,julianday(r.last_at) AS time,chosen.ordinal
+  FROM chosen JOIN requests AS r ON r.id=chosen.id AND r.first_at=chosen.first_at
+  WHERE chosen.kind='connection'
+  UNION ALL
+  SELECT r.id,'dns',r.instance_id,NULL,NULL,NULL,NULL,r.question,r.query_type,r.attempts,
+    r.first_at,r.last_at,r.rule_id,r.state,r.clients,NULL,NULL,julianday(r.last_at),chosen.ordinal
+  FROM chosen JOIN dns_requests AS r ON r.id=chosen.id AND r.first_at=chosen.first_at
+  WHERE chosen.kind='dns'
+  UNION ALL
+  SELECT r.client_ip,'host',NULL,NULL,r.client_ip,NULL,NULL,NULL,NULL,r.attempts,
+    r.first_at,r.last_at,NULL,CASE WHEN r.dismissed_at IS NULL THEN 'needs-review' ELSE 'dismissed' END,
+    NULL,r.destinations,r.names,julianday(r.last_at),chosen.ordinal
+  FROM chosen JOIN host_requests AS r ON r.client_ip=chosen.id AND r.first_at=chosen.first_at
+  WHERE chosen.kind='host'`;
 
 export type EventScan = "recent" | "full";
 
@@ -182,31 +207,54 @@ export class DashboardReads {
         }),
       );
   }
-  // One view of the Requests: the newest 500 of every kind except dismissed hosts, or the newest
-  // 500 dismissed hosts, which are kept apart so they never displace Requests. Either view adds
-  // the host Request at `host` when it is not among them.
+  // Index-only reads omit the default first page. Page reads use the
+  // captured identities, so repeated attempts and new arrivals cannot reorder a review session.
   requests(
     policy: DashboardPolicy,
     status: DashboardStatus,
     limit: number,
     host: string | null,
     view: RequestsView,
+    page: RequestReference[] | "index" | null = null,
   ) {
     const hosts = (where: string) =>
       this.database.prepare(
         `SELECT client_ip AS id,'host' AS kind,client_ip AS peer_ip,attempts,first_at,last_at,CASE WHEN dismissed_at IS NULL THEN 'needs-review' ELSE 'dismissed' END AS state,destinations,names FROM host_requests WHERE ${where}`,
       );
 
-    const rows =
+    const visible =
       view === "dismissed"
-        ? hosts(
-            "dismissed_at IS NOT NULL ORDER BY julianday(last_at) DESC,client_ip DESC LIMIT 500",
-          ).all()
-        : this.database
+        ? "state='dismissed'"
+        : "state NOT IN ('dismissed','resolved')";
+
+    const queue =
+      page === null || page === "index"
+        ? this.database
             .prepare(
-              "SELECT id,'connection' AS kind,instance_id,direction,peer_ip,protocol,port,NULL AS question,NULL AS query_type,attempts,first_at,last_at,rule_id,state,clients,NULL AS destinations,NULL AS names,julianday(last_at) AS time FROM requests WHERE state != ? UNION ALL SELECT id,'dns' AS kind,instance_id,NULL,NULL,NULL,NULL,question,query_type,attempts,first_at,last_at,rule_id,state,clients,NULL,NULL,julianday(last_at) AS time FROM dns_requests WHERE state != ? UNION ALL SELECT client_ip,'host' AS kind,NULL,NULL,client_ip,NULL,NULL,NULL,NULL,attempts,first_at,last_at,NULL,CASE WHEN dismissed_at IS NULL THEN 'needs-review' ELSE 'dismissed' END,NULL,destinations,names,julianday(last_at) AS time FROM host_requests WHERE dismissed_at IS NULL ORDER BY time DESC,id DESC LIMIT 500",
+              `SELECT id,kind,instance_id,first_at,state FROM (${requestRowsSql}) WHERE ${visible} ORDER BY time DESC,id DESC,kind DESC`,
             )
-            .all("resolved", "resolved");
+            .all()
+            .map((row) => ({
+              request: [row.kind, row.id, row.first_at],
+              instanceId: row.instance_id,
+              state: row.state,
+            }))
+        : null;
+
+    const rows =
+      page === "index" || page?.length === 0
+        ? []
+        : page === null
+          ? this.database
+              .prepare(
+                `SELECT * FROM (${requestRowsSql}) WHERE ${visible} ORDER BY time DESC,id DESC,kind DESC LIMIT ?`,
+              )
+              .all(REQUEST_PAGE_SIZE)
+          : this.database
+              .prepare(
+                `WITH chosen AS (SELECT key AS ordinal,json_extract(value,'$[0]') AS kind,json_extract(value,'$[1]') AS id,json_extract(value,'$[2]') AS first_at FROM json_each(?)) SELECT * FROM (${requestPageRowsSql}) WHERE ${visible} ORDER BY ordinal`,
+              )
+              .all(JSON.stringify(page));
 
     if (
       host !== null &&
@@ -232,6 +280,7 @@ export class DashboardReads {
 
     return parseDashboard(requestsSnapshotSchema, {
       view,
+      queue,
       retention: {
         pending: Number(count.count),
         limit,

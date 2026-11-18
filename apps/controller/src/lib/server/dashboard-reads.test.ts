@@ -1,17 +1,27 @@
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
-import type { DashboardStatus } from "@traffic-policy/contracts/dashboard";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type {
+  DashboardStatus,
+  RequestReference,
+} from "@traffic-policy/contracts/dashboard";
 import {
   browserName,
   DashboardReads,
   SUGGESTION_SCAN_LIMIT,
 } from "./dashboard-reads.ts";
-import { HISTORY_GROUP } from "./store.ts";
+import {
+  HISTORY_GROUP,
+  MAX_CONNECTION_REQUESTS,
+  MAX_DNS_REQUESTS,
+  MAX_HOST_REQUESTS,
+} from "./store.ts";
 
 const databases: DatabaseSync[] = [];
 
 afterEach(() => {
+  vi.restoreAllMocks();
+
   for (const database of databases.splice(0)) database.close();
 });
 
@@ -49,9 +59,9 @@ function fixture() {
     step: (previous, value) =>
       (BigInt(String(previous)) + BigInt(String(value))).toString(),
   });
-  database.exec(`CREATE TABLE requests(id TEXT,instance_id TEXT,direction TEXT,peer_ip TEXT,protocol INTEGER,port INTEGER,attempts TEXT,first_at TEXT,last_at TEXT,rule_id TEXT,state TEXT,clients TEXT);
- CREATE TABLE dns_requests(id TEXT,instance_id TEXT,question TEXT,query_type TEXT,attempts TEXT,first_at TEXT,last_at TEXT,rule_id TEXT,state TEXT,clients TEXT);
- CREATE TABLE host_requests(client_ip TEXT,attempts TEXT,first_at TEXT,last_at TEXT,destinations TEXT,names TEXT,dismissed_at TEXT);
+  database.exec(`CREATE TABLE requests(id TEXT PRIMARY KEY,instance_id TEXT,direction TEXT,peer_ip TEXT,protocol INTEGER,port INTEGER,attempts TEXT,first_at TEXT,last_at TEXT,rule_id TEXT,state TEXT,clients TEXT);
+ CREATE TABLE dns_requests(id TEXT PRIMARY KEY,instance_id TEXT,question TEXT,query_type TEXT,attempts TEXT,first_at TEXT,last_at TEXT,rule_id TEXT,state TEXT,clients TEXT);
+ CREATE TABLE host_requests(client_ip TEXT PRIMARY KEY,attempts TEXT,first_at TEXT,last_at TEXT,destinations TEXT,names TEXT,dismissed_at TEXT);
  CREATE TABLE conditions(code TEXT,message TEXT,first_at TEXT,last_at TEXT,occurrences TEXT,recovered_at TEXT);
  CREATE TABLE audit(id TEXT,at TEXT,actor TEXT,action TEXT,subject TEXT,details TEXT);
  CREATE TABLE events(id TEXT,at TEXT,details TEXT,type TEXT,instance_id TEXT,peer_ip TEXT,question TEXT GENERATED ALWAYS AS (json_extract(details,'$.question')) VIRTUAL,history_group TEXT GENERATED ALWAYS AS (${HISTORY_GROUP}) VIRTUAL);
@@ -64,6 +74,244 @@ function fixture() {
 }
 
 describe("typed dashboard reads", () => {
+  it("reads only the index on request and preserves the default first page and linked hosts", () => {
+    const { database, reads } = fixture();
+    database
+      .prepare("INSERT INTO requests VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
+      .run(
+        "connection",
+        instanceId,
+        "outgoing",
+        "192.0.2.1",
+        6,
+        443,
+        "1",
+        at,
+        at,
+        ruleId,
+        "needs-review",
+        "[]",
+      );
+    database
+      .prepare("INSERT INTO host_requests VALUES(?,?,?,?,?,?,?)")
+      .run("192.0.2.20", "1", at, at, "[]", "[]", at);
+    const page = reads.requests(policy, status, 20000, null, "main");
+    const index = reads.requests(policy, status, 20000, null, "main", "index");
+
+    expect(page.requests).toHaveLength(1);
+    expect(index.requests).toEqual([]);
+    expect(index.queue).toEqual(page.queue);
+
+    const linked = reads.requests(
+      policy,
+      status,
+      20000,
+      "192.0.2.20",
+      "main",
+      "index",
+    );
+
+    expect(linked.queue).toEqual(index.queue);
+    expect(linked.requests).toMatchObject([
+      { kind: "host", clientIp: "192.0.2.20", state: "dismissed" },
+    ]);
+    expect(
+      reads.requests(policy, status, 20000, null, "dismissed", "index"),
+    ).toMatchObject({
+      requests: [],
+      queue: [{ request: ["host", "192.0.2.20", at] }],
+    });
+  });
+
+  it("reads mixed request kinds in captured order and skips changed, resolved, missing, or hidden identities", () => {
+    const { database, reads } = fixture();
+
+    const connection = database.prepare(
+      "INSERT INTO requests VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+    );
+
+    const host = database.prepare(
+      "INSERT INTO host_requests VALUES(?,?,?,?,?,?,?)",
+    );
+
+    connection.run(
+      "shared",
+      instanceId,
+      "incoming",
+      "192.0.2.1",
+      17,
+      -1,
+      "2",
+      at,
+      at,
+      ruleId,
+      "applying",
+      "[]",
+    );
+    connection.run(
+      "resolved",
+      instanceId,
+      "outgoing",
+      "192.0.2.2",
+      6,
+      443,
+      "1",
+      at,
+      at,
+      ruleId,
+      "resolved",
+      "[]",
+    );
+    database
+      .prepare("INSERT INTO dns_requests VALUES(?,?,?,?,?,?,?,?,?,?)")
+      .run(
+        "shared",
+        instanceId,
+        "api.example.test",
+        "AAAA",
+        "3",
+        at,
+        at,
+        null,
+        "failed",
+        "[]",
+      );
+    host.run("192.0.2.20", "1", at, at, "[]", "[]", null);
+    host.run("192.0.2.21", "1", at, at, "[]", "[]", at);
+
+    const result = reads.requests(policy, status, 20000, null, "main", [
+      ["host", "192.0.2.20", at],
+      ["dns", "shared", at],
+      ["connection", "shared", at],
+      ["connection", "missing", at],
+      ["connection", "resolved", at],
+      ["connection", "shared", "2026-10-09T00:00:00.000Z"],
+      ["host", "192.0.2.21", at],
+      ["connection", "shared", at],
+    ]);
+
+    expect(result.queue).toBeNull();
+    expect(result.requests.map((row) => [row.kind, row.id, row.state])).toEqual(
+      [
+        ["host", "192.0.2.20", "needs-review"],
+        ["dns", "shared", "failed"],
+        ["connection", "shared", "applying"],
+        ["connection", "shared", "applying"],
+      ],
+    );
+    expect(result.requests[2]).toMatchObject({
+      kind: "connection",
+      direction: "incoming",
+      protocol: 17,
+      port: null,
+    });
+    expect(
+      reads.requests(policy, status, 20000, null, "dismissed", [
+        ["connection", "shared", at],
+        ["host", "192.0.2.20", at],
+        ["host", "192.0.2.21", at],
+      ]).requests,
+    ).toMatchObject([
+      { kind: "host", clientIp: "192.0.2.21", state: "dismissed" },
+    ]);
+  });
+
+  it("looks up captured page identities by primary key instead of scanning retained request tables", () => {
+    const { database, reads } = fixture();
+
+    const connection = database.prepare(
+      "INSERT INTO requests VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+    );
+
+    const dns = database.prepare(
+      "INSERT INTO dns_requests VALUES(?,?,?,?,?,?,?,?,?,?)",
+    );
+
+    const host = database.prepare(
+      "INSERT INTO host_requests VALUES(?,?,?,?,?,?,?)",
+    );
+
+    database.exec("BEGIN");
+
+    for (let index = 0; index < MAX_CONNECTION_REQUESTS; index++)
+      connection.run(
+        String(index),
+        instanceId,
+        "outgoing",
+        "192.0.2.1",
+        6,
+        443,
+        "1",
+        at,
+        at,
+        ruleId,
+        "needs-review",
+        "[]",
+      );
+
+    for (let index = 0; index < MAX_DNS_REQUESTS; index++)
+      dns.run(
+        "dns-" + index,
+        instanceId,
+        "host-" + index + ".example.test",
+        "A",
+        "1",
+        at,
+        at,
+        null,
+        "needs-review",
+        "[]",
+      );
+
+    for (let index = 0; index < MAX_HOST_REQUESTS; index++)
+      host.run(
+        "2001:db8::" + index.toString(16),
+        "1",
+        at,
+        at,
+        "[]",
+        "[]",
+        null,
+      );
+    database.exec("COMMIT; ANALYZE");
+    const originalPrepare = database.prepare.bind(database);
+    const prepare = vi.spyOn(database, "prepare");
+
+    const references: RequestReference[] = Array.from(
+      { length: 100 },
+      (_, index) => ["connection", String(index), at],
+    );
+
+    const result = reads.requests(
+      policy,
+      status,
+      20000,
+      null,
+      "main",
+      references,
+    );
+
+    const pageQuery = prepare.mock.calls.find(([sql]) =>
+      sql.startsWith("WITH chosen AS"),
+    )![0];
+
+    const plan = originalPrepare("EXPLAIN QUERY PLAN " + pageQuery).all(
+      JSON.stringify(references),
+    );
+
+    expect(result.requests).toHaveLength(100);
+    expect(
+      plan.some((row) =>
+        /\bSCAN (?:r|requests|dns_requests|host_requests)\b/.test(
+          String(row.detail),
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      plan.filter((row) => /\bSEARCH r USING INDEX\b/.test(String(row.detail))),
+    ).toHaveLength(3);
+  });
+
   it("lists names seen for a request's address from DNS answers and connections, newest first", () => {
     const { database, reads } = fixture();
     const insert = database.prepare("INSERT INTO events VALUES(?,?,?,?,?,?)");

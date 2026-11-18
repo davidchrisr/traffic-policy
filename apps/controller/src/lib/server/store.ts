@@ -26,6 +26,7 @@ import {
   gatewayEndpointSchema,
   type MonitorSelection,
   type RequestsView,
+  type RequestReference,
   type RulesSnapshot,
   rulesSnapshotSchema,
   storageSnapshotSchema,
@@ -2206,14 +2207,60 @@ export class ControllerStore {
       selected,
     );
   }
-  requests(host: string | null = null, view: RequestsView = "main") {
+  requests(
+    host: string | null = null,
+    view: RequestsView = "main",
+    page: RequestReference[] | "index" | null = null,
+  ) {
     return this.reads.requests(
       this.desired(),
       this.status(),
       MAX_PENDING_REQUESTS,
       host,
       view,
+      page,
     );
+  }
+  clearRequests(
+    requests: RequestReference[],
+    client: AuditClient | null = null,
+  ) {
+    return this.transaction(() => {
+      const counts = { connection: 0, dns: 0, host: 0 };
+
+      const statements = {
+        connection: this.database.prepare(
+          "DELETE FROM requests WHERE id=? AND first_at=? AND state='needs-review'",
+        ),
+        dns: this.database.prepare(
+          "DELETE FROM dns_requests WHERE id=? AND first_at=? AND state='needs-review'",
+        ),
+        host: this.database.prepare(
+          "DELETE FROM host_requests WHERE client_ip=? AND first_at=? AND dismissed_at IS NULL",
+        ),
+      };
+
+      const seen = new Set<string>();
+
+      for (const [kind, id, firstAt] of requests) {
+        const key = JSON.stringify([kind, id, firstAt]);
+
+        if (seen.has(key)) continue;
+        seen.add(key);
+        counts[kind] += Number(statements[kind].run(id, firstAt).changes);
+      }
+
+      const cleared = counts.connection + counts.dns + counts.host;
+      const result = { cleared, skipped: seen.size - cleared };
+      this.pruneRequests();
+      this.audit("Admin", "requests-cleared", "requests", {
+        ...result,
+        counts,
+        client,
+      });
+
+      return result;
+    });
   }
   // A dismissed host Request stops asking for review until it is restored; the host's later drops
   // still count, and registering the host resolves it.
