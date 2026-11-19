@@ -25,14 +25,15 @@
     subjectPath,
   } from "@traffic-policy/core";
   import {
-    combineStates,
+    decideLookup,
+    builtInLock,
     decideService,
     inspectorBuiltIns,
     inspectorRules,
     policyTree,
+    rowDescription,
     reviewKeys,
     ruleTitle,
-    stateDescription,
     type ServiceDecision,
   } from "#lib/rule-state.ts";
   import Time from "#lib/components/Time.svelte";
@@ -198,16 +199,67 @@
 
   const destinations = $derived(groupDestinations(shown));
 
+  const shownDenials = $derived(
+    view.dnsDenials.filter(
+      (denial) =>
+        !search ||
+        `${denial.question} ${model.instances.find((instance) => instance.id === denial.instanceId)?.name}`
+          .toLowerCase()
+          .includes(search.toLowerCase()),
+    ),
+  );
+
   const groups = $derived(
     model.instances.map((instance) => {
       const peers = destinations.filter(
         (peer) => peer.instanceId === instance.id,
       );
 
+      const denials = shownDenials.filter(
+        (denial) => denial.instanceId === instance.id,
+      );
+
       // Every bar in an instance measures against the instance's total, so no row outgrows its parent.
-      return { ...instance, peers, ...trafficTotals(peers) };
+      return { ...instance, peers, denials, ...trafficTotals(peers) };
     }),
   );
+
+  // Each denied name's lookups under the desired policy, decided once per refresh.
+  const lookupStates = $derived(
+    new Map(
+      view.dnsDenials.map((denial) => [
+        JSON.stringify([denial.instanceId, denial.question]),
+        decideLookup(
+          model.rules,
+          model.instances,
+          model.ruleSets,
+          denial.instanceId,
+          denial.question,
+          denial.review,
+        ),
+      ]),
+    ),
+  );
+
+  // A row's state from its services and its denied lookups.
+  function nameState(
+    instanceId: string,
+    decisions: (ServiceDecision | undefined)[],
+    lookups: (typeof view.dnsDenials)[number][],
+  ) {
+    return rowDescription(
+      decisions,
+      lookups.map(
+        (lookup) =>
+          lookupStates.get(JSON.stringify([instanceId, lookup.question])) ??
+          undefined,
+      ),
+    );
+  }
+
+  // A rule for a name; the DNS root has no name, so its rule matches any destination.
+  const namePeer = (kind: "domain" | "hostname", name: string) =>
+    name === "." ? undefined : { kind, value: name };
 
   const selectedName = $derived(
     model.instances.find((instance) => instance.id === selectedInstance)?.name,
@@ -353,18 +405,6 @@
     );
   }
 
-  function rowState(list: (ServiceDecision | undefined)[]) {
-    const state = combineStates(list.map((decision) => decision?.state));
-
-    return {
-      state,
-      description: stateDescription(
-        state,
-        list.length === 1 ? list[0] : undefined,
-      ),
-    };
-  }
-
   const selectionDecisions = $derived.by(() => {
     if (!selectedInstance) return [];
 
@@ -429,7 +469,7 @@
   scale: bigint,
 )}
   {#each peers as peer (peer.key)}
-    {@const peerState = rowState(serviceDecisions(peer.services))}
+    {@const peerState = rowDescription(serviceDecisions(peer.services), [])}
     <div
       class="list-row monitor-row monitor-destination"
       data-selected={!selected && selectedPeer === peer.key}
@@ -509,7 +549,8 @@
     </div>
     {#if expandedPeers.includes(peer.key)}
       {#each peer.services as service (service.key)}
-        {@const serviceState = rowState(serviceDecisions([service]))}
+        {@const serviceDecision = decisions.get(service.key)}
+        {@const serviceState = rowDescription([serviceDecision], [])}
         {@const label = serviceLabel(service.protocol, service.port)}
         <div
           class="list-row monitor-row monitor-service"
@@ -538,6 +579,7 @@
               state={serviceState.state}
               scope={`${peer.peerIp} ${label} ${service.direction}`}
               description={serviceState.description}
+              locked={builtInLock(serviceDecision)}
               onallow={() => create("allow", peer.instanceId, service)}
               onblock={() => create("block", peer.instanceId, service)}
             />
@@ -579,7 +621,7 @@
     <div class="control-row mb-4">
       <Input
         aria-label="Search traffic"
-        placeholder="Search instances, destinations, or services"
+        placeholder="Search instances, destinations, services, or lookups"
         bind:value={search}
         class="min-w-0 flex-1"
       />
@@ -599,6 +641,9 @@
       </p>{:else if deniedTruncated}<p class="text-pending mb-3 text-xs">
         Some services with only dropped packets are not shown.
       </p>{/if}
+    {#if view.dnsDenialsLimited}<p class="text-pending mb-3 text-xs">
+        Only the newest denied lookups are shown.
+      </p>{/if}
     {#if model.namesTruncated}<p class="text-pending mb-3 text-xs">
         Name observations are limited for this period. Use a shorter period for
         complete name grouping. IP traffic totals are unchanged.
@@ -617,8 +662,10 @@
             : "Loading traffic for this period…"}
         </p>{:else}
         {#each groups as group (group.id)}
-          {@const groupState = rowState(
+          {@const groupState = nameState(
+            group.id,
             serviceDecisions(group.peers.flatMap((peer) => peer.services)),
+            group.denials,
           )}
           <section class="mb-3" aria-label={group.name}>
             <div
@@ -632,8 +679,10 @@
               <Button
                 variant="ghost"
                 size="icon"
-                class={group.peers.length ? undefined : "invisible"}
-                disabled={!group.peers.length}
+                class={group.peers.length || group.denials.length
+                  ? undefined
+                  : "invisible"}
+                disabled={!group.peers.length && !group.denials.length}
                 aria-label={`${expanded.includes(group.id) ? "Collapse" : "Expand"} ${group.name}`}
                 aria-expanded={expanded.includes(group.id)}
                 onclick={() => expand(group.id)}
@@ -680,13 +729,24 @@
               </div>
             </div>
             {#if expanded.includes(group.id)}
-              {@const named = groupNames(group.peers, observedNames)}
+              {@const named = groupNames(
+                group.peers,
+                observedNames,
+                group.denials,
+              )}
               {#each named.domains as domain (domain.name)}
                 {@const domainKey = nameKey("domain", group.id, domain.name)}
-                {@const domainState = rowState(
+                {@const domainState = nameState(
+                  group.id,
                   domain.hosts.flatMap((host) =>
                     nameDecisions(host.peers, host.name),
                   ),
+                  domain.hosts.flatMap((host) =>
+                    host.lookup ? [host.lookup] : [],
+                  ),
+                )}
+                {@const domainTraffic = domain.hosts.some(
+                  (host) => host.observed,
                 )}
                 <div
                   class="list-row monitor-row monitor-destination"
@@ -702,24 +762,29 @@
                         size={16}
                       />{:else}<ChevronRight size={16} />{/if}</Button
                   >
-                  <button
-                    class="monitor-name"
-                    aria-label={`Inspect domain ${domain.name}`}
-                    aria-pressed={nameScope?.key === domainKey}
-                    onclick={() =>
-                      inspect({
-                        kind: "domain",
-                        instanceId: group.id,
-                        name: domain.name,
-                        key: domainKey,
-                      })}
-                    ><DottedName value={domain.name} /><span
-                      class="block muted text-xs"
-                      >{domain.hosts.length} observed {domain.hosts.length === 1
+                  {#snippet domainLabel()}<DottedName
+                      value={domain.name}
+                    /><span class="block muted text-xs"
+                      >{domain.hosts.length}
+                      {domain.hosts.length === 1
                         ? "hostname"
                         : "hostnames"}</span
-                    ></button
-                  >
+                    >{/snippet}
+                  <!-- A name with only denied lookups has no traffic to inspect. -->
+                  {#if domainTraffic}<button
+                      class="monitor-name"
+                      aria-label={`Inspect domain ${domain.name}`}
+                      aria-pressed={nameScope?.key === domainKey}
+                      onclick={() =>
+                        inspect({
+                          kind: "domain",
+                          instanceId: group.id,
+                          name: domain.name,
+                          key: domainKey,
+                        })}>{@render domainLabel()}</button
+                    >{:else}<span class="monitor-name"
+                      >{@render domainLabel()}</span
+                    >{/if}
                   <div
                     class="monitor-measure"
                     title={listingTruncated
@@ -738,15 +803,23 @@
                       scope={`domain ${domain.name}`}
                       description={domainState.description}
                       onallow={() =>
-                        create("allow", group.id, undefined, undefined, {
-                          kind: "domain",
-                          value: domain.name,
-                        })}
+                        create(
+                          "allow",
+                          group.id,
+                          undefined,
+                          undefined,
+                          namePeer("domain", domain.name),
+                          "outgoing",
+                        )}
                       onblock={() =>
-                        create("block", group.id, undefined, undefined, {
-                          kind: "domain",
-                          value: domain.name,
-                        })}
+                        create(
+                          "block",
+                          group.id,
+                          undefined,
+                          undefined,
+                          namePeer("domain", domain.name),
+                          "outgoing",
+                        )}
                     />
                   </div>
                 </div>
@@ -758,8 +831,10 @@
                         group.id,
                         host.name,
                       )}
-                      {@const hostState = rowState(
+                      {@const hostState = nameState(
+                        group.id,
                         nameDecisions(host.peers, host.name),
+                        host.lookup ? [host.lookup] : [],
                       )}
                       <div
                         class="list-row monitor-row monitor-destination"
@@ -768,6 +843,8 @@
                         <Button
                           variant="ghost"
                           size="icon"
+                          class={host.peers.length ? undefined : "invisible"}
+                          disabled={!host.peers.length}
                           aria-label={`Expand hostname ${host.name}`}
                           aria-expanded={expandedNames.includes(hostKey)}
                           onclick={() => expandName(hostKey)}
@@ -775,18 +852,33 @@
                               size={16}
                             />{:else}<ChevronRight size={16} />{/if}</Button
                         >
-                        <button
-                          class="monitor-name"
-                          aria-label={`Inspect hostname ${host.name}`}
-                          aria-pressed={nameScope?.key === hostKey}
-                          onclick={() =>
-                            inspect({
-                              kind: "hostname",
-                              instanceId: group.id,
-                              name: host.name,
-                              key: hostKey,
-                            })}><DottedName value={host.name} /></button
-                        >
+                        {#snippet hostLabel()}<DottedName
+                            value={host.name}
+                          />{#if host.name === "."}<span class="muted text-xs">
+                              DNS root</span
+                            >{/if}{#if host.lookup}<span
+                              class="block muted text-xs"
+                              >{host.lookup.lookups.toLocaleString()} denied {host
+                                .lookup.lookups === 1
+                                ? "lookup"
+                                : "lookups"}{separator}<Time
+                                value={host.lookup.lastAt}
+                              /></span
+                            >{/if}{/snippet}
+                        {#if host.observed}<button
+                            class="monitor-name"
+                            aria-label={`Inspect hostname ${host.name}`}
+                            aria-pressed={nameScope?.key === hostKey}
+                            onclick={() =>
+                              inspect({
+                                kind: "hostname",
+                                instanceId: group.id,
+                                name: host.name,
+                                key: hostKey,
+                              })}>{@render hostLabel()}</button
+                          >{:else}<span class="monitor-name"
+                            >{@render hostLabel()}</span
+                          >{/if}
                         <div
                           class="monitor-measure"
                           title={listingTruncated
@@ -805,15 +897,23 @@
                             scope={`hostname ${host.name}`}
                             description={hostState.description}
                             onallow={() =>
-                              create("allow", group.id, undefined, undefined, {
-                                kind: "hostname",
-                                value: host.name,
-                              })}
+                              create(
+                                "allow",
+                                group.id,
+                                undefined,
+                                undefined,
+                                namePeer("hostname", host.name),
+                                "outgoing",
+                              )}
                             onblock={() =>
-                              create("block", group.id, undefined, undefined, {
-                                kind: "hostname",
-                                value: host.name,
-                              })}
+                              create(
+                                "block",
+                                group.id,
+                                undefined,
+                                undefined,
+                                namePeer("hostname", host.name),
+                                "outgoing",
+                              )}
                           />
                         </div>
                       </div>
@@ -885,10 +985,10 @@
         {/each}
         {#if !model.instances.length}<div class="empty-state">
             Add an instance in Settings to start managing its permissions.
-          </div>{:else if roster.length && !shown.length}<p
+          </div>{:else if (roster.length || view.dnsDenials.length) && !shown.length && !shownDenials.length}<p
             class="muted py-6 text-center"
           >
-            No destinations or services match this search.
+            No destinations, services, or lookups match this search.
           </p>{/if}
       {/if}
     </div>
@@ -1075,7 +1175,11 @@
               row.rule.subject.instanceId === selectedInstance)}
           <div class="list-row inspector-rule" data-dim={row.note !== null}>
             <RuleDecision
-              state={ruleState(row.rule) === "active" ? row.rule.action : null}
+              state={ruleState(row.rule) !== "active"
+                ? null
+                : isCatchAll(row.rule)
+                  ? "default"
+                  : row.rule.action}
               scope={`rule ${ruleTitle(row.rule)}`}
               description={row.note ??
                 `${row.rule.action === "allow" ? "Allows" : "Blocks"} this traffic`}

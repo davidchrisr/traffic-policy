@@ -35,6 +35,9 @@ const EVENT_SUMMARY_LIMIT = 5000;
 // The most unregistered drop groups one Monitor read returns.
 const UNREGISTERED_DROP_GROUPS = 50;
 
+// The most denied DNS questions one Monitor read returns.
+const DNS_DENIAL_GROUPS = 1000;
+
 // The most events, of any instance, read in one slice of an event summary. A recent summary reads
 // one slice; a whole-period scan reads slice after slice and lets other requests run between them.
 const EVENT_SCAN_SLICE = 100000;
@@ -650,6 +653,64 @@ export class DashboardReads {
       samplesLimited: samples.length > EVENT_SUMMARY_LIMIT,
     };
   }
+  // Lookups the gateway denied for the given instances, grouped by instance and question, newest
+  // first. Reads the newest EVENT_SUMMARY_LIMIT denials in the period through the denial index; the
+  // unary plus keeps the instance filter off the other event indexes.
+  private dnsDenials(instances: string[], from: string, to: string) {
+    if (!instances.length) return { dnsDenials: [], dnsDenialsLimited: false };
+
+    const denials = this.database
+      .prepare(
+        `SELECT instance_id,question,at,json_extract(details,'$.details.queryType') AS query_type FROM events WHERE type='dns' AND json_extract(details,'$.details.outcome')='policy-denied' AND at>=? AND at<? AND +instance_id IN (${instances.map(() => "?").join(",")}) ORDER BY at DESC LIMIT ?`,
+      )
+      .all(from, to, ...instances, EVENT_SUMMARY_LIMIT + 1);
+
+    // DNS Requests open for review, which Monitor shows as waiting while the catch-all decides.
+    const reviews = new Set(
+      this.database
+        .prepare(
+          `SELECT instance_id,question FROM dns_requests WHERE state='needs-review' AND instance_id IN (${instances.map(() => "?").join(",")})`,
+        )
+        .all(...instances)
+        .map((row) => JSON.stringify([row.instance_id, row.question])),
+    );
+
+    const groups = new Map<
+      string,
+      {
+        instanceId: string;
+        question: string;
+        domain: string | null;
+        review: boolean;
+        queryType: string;
+        lookups: number;
+        lastAt: string;
+      }
+    >();
+
+    for (const row of denials.slice(0, EVENT_SUMMARY_LIMIT)) {
+      const key = JSON.stringify([row.instance_id, row.question]);
+      const group = groups.get(key);
+
+      if (group) group.lookups++;
+      else
+        groups.set(key, {
+          instanceId: String(row.instance_id),
+          question: String(row.question),
+          domain: registrableDomain(String(row.question)),
+          review: reviews.has(key),
+          queryType: String(row.query_type),
+          lookups: 1,
+          lastAt: new Date(String(row.at)).toISOString(),
+        });
+    }
+
+    return {
+      dnsDenials: [...groups.values()].slice(0, DNS_DENIAL_GROUPS),
+      dnsDenialsLimited:
+        denials.length > EVENT_SUMMARY_LIMIT || groups.size > DNS_DENIAL_GROUPS,
+    };
+  }
   // Counted packets per Block rule and direction for one instance, beside the samples recorded
   // over the same window, which starts at the counter bucket containing `from`.
   private blockedTotals(
@@ -1115,6 +1176,13 @@ export class DashboardReads {
       namesTruncated: observed.length > 5000,
       eventSummary,
       reviews,
+      ...this.dnsDenials(
+        selection.instanceId === undefined
+          ? active
+          : active.filter((id) => id === selection.instanceId),
+        from,
+        to,
+      ),
       rules: policy.rules,
       ruleSets: policy.ruleSets,
       localNetworks: policy.settings.localNetworks,

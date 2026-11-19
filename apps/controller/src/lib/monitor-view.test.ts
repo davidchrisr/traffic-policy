@@ -48,6 +48,8 @@ function snapshot(services: MonitorService[] = [service]): MonitorSnapshot {
     namesTruncated: false,
     eventSummary: null,
     reviews: [],
+    dnsDenials: [],
+    dnsDenialsLimited: false,
     rules: [],
     ruleSets: [],
     localNetworks: [],
@@ -112,6 +114,28 @@ describe("Monitor view ownership", () => {
     view.setPeriod("120");
     await view.refresh();
     expect(calls[2]!.get("peerIp")).toBe(service.peerIp);
+  });
+  it("keeps denied lookups from the unscoped roster load", async () => {
+    const denial = {
+      instanceId,
+      question: "blocked.example.com",
+      domain: "example.com",
+      review: true,
+      queryType: "A",
+      lookups: 2,
+      lastAt: new Date(1000).toISOString(),
+    };
+
+    const view = create(async (query) => ({
+      ...snapshot(),
+      dnsDenials: query.has("instanceId") ? [] : [denial],
+      dnsDenialsLimited: !query.has("instanceId"),
+    }));
+
+    view.select({ kind: "instance", instanceId });
+    await view.refresh();
+    expect(view.snapshot.dnsDenials).toEqual([denial]);
+    expect(view.snapshot.dnsDenialsLimited).toBe(true);
   });
   it("does not refetch or cancel an in-flight load when the same entry is selected", async () => {
     let resolve!: (value: MonitorSnapshot) => void;

@@ -36,6 +36,8 @@ export interface MonitorViewState {
   names: MonitorSnapshot["names"];
   reviews: MonitorSnapshot["reviews"];
   servicesTruncated: boolean;
+  dnsDenials: MonitorSnapshot["dnsDenials"];
+  dnsDenialsLimited: boolean;
   busy: boolean;
   // A whole-period event scan is running, and when the kept whole-period summary of this view was
   // scanned.
@@ -121,6 +123,8 @@ export class MonitorView {
       names: initial.names,
       reviews: initial.reviews,
       servicesTruncated: initial.servicesTruncated,
+      dnsDenials: initial.dnsDenials,
+      dnsDenialsLimited: initial.dnsDenialsLimited,
       busy: false,
       scanning: false,
       scannedAt: null,
@@ -154,6 +158,8 @@ export class MonitorView {
           names: next.roster.names,
           reviews: next.roster.reviews,
           servicesTruncated: next.roster.servicesTruncated,
+          dnsDenials: next.roster.dnsDenials,
+          dnsDenialsLimited: next.roster.dnsDenialsLimited,
           error: "",
         });
       },

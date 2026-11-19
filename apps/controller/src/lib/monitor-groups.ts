@@ -81,6 +81,7 @@ export function trafficBar(item: Traffic, scale: bigint) {
   };
 }
 
+// Denied lookups join the hostname rows of their names, so a name with no traffic is listed too.
 export function groupNames<
   T extends {
     key: string;
@@ -89,6 +90,7 @@ export function groupNames<
     receivedBytes: string;
     sentBytes: string;
   },
+  L extends { question: string; domain: string | null } = never,
 >(
   peers: T[],
   names: {
@@ -97,9 +99,33 @@ export function groupNames<
     hostname: string;
     domain: string | null;
   }[],
+  lookups: L[] = [],
 ) {
-  const domains = new Map<string, Map<string, T[]>>(),
-    ungrouped: (T & { names: string[] })[] = [];
+  const domains = new Map<
+      string,
+      Map<string, { peers: T[]; lookup: L | null }>
+    >(),
+    ungrouped: (T & { names: string[] })[] = [],
+    // Names observed on IPs that carry several names: their traffic stays under IP addresses.
+    shared = new Set<string>();
+
+  const host = (domain: string, hostname: string) => {
+    let hosts = domains.get(domain);
+
+    if (!hosts) {
+      hosts = new Map();
+      domains.set(domain, hosts);
+    }
+
+    let entry = hosts.get(hostname);
+
+    if (!entry) {
+      entry = { peers: [], lookup: null };
+      hosts.set(hostname, entry);
+    }
+
+    return entry;
+  };
 
   for (const peer of peers) {
     const aliases = names.filter(
@@ -110,6 +136,7 @@ export function groupNames<
     // An IP joins a name only when exactly one name was observed for it; otherwise it is listed
     // under IP addresses with every observed name as secondary text.
     if (aliases.length !== 1) {
+      for (const alias of aliases) shared.add(alias.hostname);
       ungrouped.push({
         ...peer,
         names: aliases.map((alias) => alias.hostname).sort(),
@@ -117,18 +144,12 @@ export function groupNames<
       continue;
     }
 
-    const label = aliases[0]!,
-      domain = label.domain ?? label.hostname;
-
-    let hosts = domains.get(domain);
-
-    if (!hosts) {
-      hosts = new Map();
-      domains.set(domain, hosts);
-    }
-
-    hosts.set(label.hostname, [...(hosts.get(label.hostname) ?? []), peer]);
+    const label = aliases[0]!;
+    host(label.domain ?? label.hostname, label.hostname).peers.push(peer);
   }
+
+  for (const lookup of lookups)
+    host(lookup.domain ?? lookup.question, lookup.question).lookup = lookup;
 
   return {
     domains: [...domains.entries()]
@@ -136,9 +157,12 @@ export function groupNames<
       .map(([name, hosts]) => {
         const entries = [...hosts.entries()]
           .sort(([left], [right]) => left.localeCompare(right))
-          .map(([hostname, members]) => ({
+          .map(([hostname, { peers: members, lookup }]) => ({
             name: hostname,
             peers: members,
+            lookup,
+            // Whether the name had traffic, here or under IP addresses, so it can be inspected.
+            observed: members.length > 0 || shared.has(hostname),
             ...trafficTotals(members),
           }));
 

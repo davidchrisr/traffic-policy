@@ -88,6 +88,100 @@ describe("Monitor destination grouping", () => {
       ],
     );
   });
+  it("lists denied lookups as hostnames of their domains, beside observed traffic", () => {
+    const grouped = groupNames(
+      [
+        {
+          key: "one",
+          instanceId: "a",
+          peerIp: "203.0.113.10",
+          receivedBytes: "1",
+          sentBytes: "2",
+        },
+      ],
+      [
+        {
+          instanceId: "a",
+          peerIp: "203.0.113.10",
+          hostname: "api.example.com",
+          domain: "example.com",
+        },
+      ],
+      [
+        { question: "api.example.com", domain: "example.com" },
+        { question: "cdn.example.com", domain: "example.com" },
+        { question: ".", domain: null },
+      ],
+    );
+
+    expect(
+      grouped.domains.map(({ name, hosts, receivedBytes, sentBytes }) => ({
+        name,
+        hosts: hosts.map((host) => ({
+          name: host.name,
+          peers: host.peers.map((peer) => peer.key),
+          lookup: host.lookup?.question ?? null,
+        })),
+        receivedBytes,
+        sentBytes,
+      })),
+    ).toEqual([
+      {
+        name: ".",
+        hosts: [{ name: ".", peers: [], lookup: "." }],
+        receivedBytes: "0",
+        sentBytes: "0",
+      },
+      {
+        name: "example.com",
+        hosts: [
+          {
+            name: "api.example.com",
+            peers: ["one"],
+            lookup: "api.example.com",
+          },
+          { name: "cdn.example.com", peers: [], lookup: "cdn.example.com" },
+        ],
+        receivedBytes: "1",
+        sentBytes: "2",
+      },
+    ]);
+  });
+  it("marks a denied name observed on a shared IP as observed, with its traffic under the IP", () => {
+    const grouped = groupNames(
+      [
+        {
+          key: "shared",
+          instanceId: "a",
+          peerIp: "203.0.113.20",
+          receivedBytes: "1",
+          sentBytes: "2",
+        },
+      ],
+      ["www.example.org", "cdn.example.org"].map((hostname) => ({
+        instanceId: "a",
+        peerIp: "203.0.113.20",
+        hostname,
+        domain: "example.org",
+      })),
+      [
+        { question: "www.example.org", domain: "example.org" },
+        { question: "api.example.org", domain: "example.org" },
+      ],
+    );
+
+    expect(grouped.ungrouped.map((peer) => peer.key)).toEqual(["shared"]);
+    expect(
+      grouped.domains[0]?.hosts.map(({ name, peers, observed }) => ({
+        name,
+        peers: peers.length,
+        observed,
+      })),
+    ).toEqual([
+      { name: "api.example.org", peers: 0, observed: false },
+      { name: "www.example.org", peers: 0, observed: true },
+    ]);
+  });
 });
 
 describe("Monitor blocked rules", () => {

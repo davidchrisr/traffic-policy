@@ -200,18 +200,24 @@ rule and direction with counted `packets` and recorded `samples` over the same
 window, which starts at the minute (within the last day) or hour containing
 `from`; more packets than samples means the rule's destination rows are
 incomplete. `reviews` lists the scopes of needs-review requests that match a
-listed service. `unregistered` reports drops of connections with no instance on
-either end in the period: `clientPackets` and `upstreamPackets` counted by the
-side they arrived on, over the same counter buckets as `blockedTotals`, and
-`drops`, the newest 5,000 sampled drops grouped by `side`, `clientIp` (the
-address that started the connection), `peerIp`, `protocol`, and `port`, newest
-first. Each group has a `samples` count, `firstAt`, `lastAt`, `request` (set
-while the client has a host Request), and `gateway`, the gateway services its
-protocol and port match when `peerIp` is a gateway address, otherwise null.
-Client-side groups at the gateway's DNS service list in `names` up to eight
-names the client looked up from a minute before `firstAt` to `lastAt`. It
-returns the newest 50 groups and sets `dropsTruncated` beyond that;
-`samplesLimited` is set when more samples matched.
+listed service. `dnsDenials` groups the newest 5,000 denied lookups of active
+instances in the period by `instanceId` and `question`, newest first, with the
+`lookups` count, the newest `queryType`, `lastAt`, the question's registrable
+`domain` (null like a name's), and `review`, set while the question's DNS
+Request is open for review; only the `instanceId` filter applies. It returns at
+most 1,000 groups and sets `dnsDenialsLimited` when either limit left denials
+out. `unregistered` reports drops of connections with no instance on either end
+in the period: `clientPackets` and `upstreamPackets` counted by the side they
+arrived on, over the same counter buckets as `blockedTotals`, and `drops`, the
+newest 5,000 sampled drops grouped by `side`, `clientIp` (the address that
+started the connection), `peerIp`, `protocol`, and `port`, newest first. Each
+group has a `samples` count, `firstAt`, `lastAt`, `request` (set while the
+client has a host Request), and `gateway`, the gateway services its protocol and
+port match when `peerIp` is a gateway address, otherwise null. Client-side
+groups at the gateway's DNS service list in `names` up to eight names the client
+looked up from a minute before `firstAt` to `lastAt`. It returns the newest 50
+groups and sets `dropsTruncated` beyond that; `samplesLimited` is set when more
+samples matched.
 
 History audit entries include `subjectRule`, the current rule when the subject
 is a rule that still exists, otherwise the newest complete rule recorded in the

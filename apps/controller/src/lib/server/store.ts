@@ -327,6 +327,7 @@ export class ControllerStore {
       CREATE INDEX IF NOT EXISTS dns_answer_suggestion ON dns_answers(instance_id,address,suggestion_client_ip,at) WHERE suggestion_client_ip IS NOT NULL;
       CREATE INDEX IF NOT EXISTS event_metadata_peer_time ON events(instance_id,peer_ip,at) WHERE type='metadata';
       CREATE INDEX IF NOT EXISTS event_host_lookup_time ON events(json_extract(details,'$.details.clientIp'),at) WHERE type='dns' AND source='suricata' AND instance_id IS NULL;
+      CREATE INDEX IF NOT EXISTS event_dns_denial_time ON events(at) WHERE type='dns' AND json_extract(details,'$.details.outcome')='policy-denied';
       CREATE TABLE IF NOT EXISTS gateway_resources (id INTEGER PRIMARY KEY CHECK(id=1),at TEXT NOT NULL,details TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS gateway_endpoint (id INTEGER PRIMARY KEY CHECK(id=1),details TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS storage_usage (name TEXT PRIMARY KEY,bytes INTEGER NOT NULL);

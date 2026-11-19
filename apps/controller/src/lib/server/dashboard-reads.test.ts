@@ -794,6 +794,188 @@ describe("typed dashboard reads", () => {
       "10.22.242.80",
     ]);
   });
+  it("lists denied lookups of active instances by question, newest first", async () => {
+    const { database, reads } = fixture();
+    const insert = database.prepare("INSERT INTO events VALUES(?,?,?,?,?,?)");
+    const otherInstance = "33333333-3333-4333-8333-333333333333";
+
+    const lookup = (
+      observedAt: string,
+      question: string,
+      queryType: string,
+      outcome = "policy-denied",
+      owner = instanceId,
+    ) => {
+      const id = randomUUID();
+
+      insert.run(
+        id,
+        observedAt,
+        JSON.stringify({
+          id,
+          observedAt,
+          type: "dns",
+          source: "resolver-gate",
+          instanceId: owner,
+          question,
+          ruleId: null,
+          details: { outcome, queryType, clientIp: "10.22.241.10" },
+        }),
+        "dns",
+        owner,
+        null,
+      );
+    };
+
+    lookup("2026-10-10T00:00:10.000Z", "blocked.example.com", "A");
+    lookup("2026-10-10T00:00:20.000Z", ".", "NS");
+    lookup("2026-10-10T00:00:30.000Z", "blocked.example.com", "AAAA");
+    // Not denials, outside the period, or from an instance that is no longer active.
+    lookup("2026-10-10T00:00:40.000Z", "allowed.example.com", "A", "confirmed");
+    lookup("2026-10-10T00:01:00.000Z", "later.example.com", "A");
+    lookup(
+      "2026-10-10T00:00:50.000Z",
+      "gone.example.com",
+      "A",
+      undefined,
+      otherInstance,
+    );
+
+    // An open DNS Request marks its name for review; a resolved one does not.
+    const request = database.prepare(
+      "INSERT INTO dns_requests(id,instance_id,question,query_type,attempts,first_at,last_at,rule_id,state,clients) VALUES(?,?,?,?,?,?,?,?,?,?)",
+    );
+
+    request.run(
+      "open",
+      instanceId,
+      "blocked.example.com",
+      "AAAA",
+      "2",
+      at,
+      at,
+      null,
+      "needs-review",
+      "[]",
+    );
+    request.run(
+      "resolved",
+      instanceId,
+      ".",
+      "NS",
+      "1",
+      at,
+      at,
+      null,
+      "resolved",
+      "[]",
+    );
+
+    const to = "2026-10-10T00:01:00.000Z";
+    const all = await reads.monitor(at, to, {}, policy, status, Date.parse(to));
+
+    expect(all.dnsDenials).toEqual([
+      {
+        instanceId,
+        question: "blocked.example.com",
+        domain: "example.com",
+        review: true,
+        queryType: "AAAA",
+        lookups: 2,
+        lastAt: "2026-10-10T00:00:30.000Z",
+      },
+      {
+        instanceId,
+        question: ".",
+        domain: null,
+        review: false,
+        queryType: "NS",
+        lookups: 1,
+        lastAt: "2026-10-10T00:00:20.000Z",
+      },
+    ]);
+    expect(all.dnsDenialsLimited).toBe(false);
+    // Denials never add to transfer totals or services.
+    expect(all.services).toEqual([]);
+    expect(all.sentBytes).toBe("0");
+
+    const scoped = await reads.monitor(
+      at,
+      to,
+      { instanceId: otherInstance },
+      policy,
+      status,
+      Date.parse(to),
+    );
+
+    expect(scoped.dnsDenials).toEqual([]);
+
+    // Rows group only the newest 5,000 denials.
+    for (let index = 0; index < 5000; index++)
+      lookup("2026-10-10T00:00:45.000Z", "flood.example.com", "A");
+
+    const limited = await reads.monitor(
+      at,
+      to,
+      {},
+      policy,
+      status,
+      Date.parse(to),
+    );
+
+    expect(limited.dnsDenials).toMatchObject([
+      { question: "flood.example.com", lookups: 5000 },
+    ]);
+    expect(limited.dnsDenialsLimited).toBe(true);
+  });
+  it("keeps the newest 1,000 denied questions", async () => {
+    const { database, reads } = fixture();
+    const insert = database.prepare("INSERT INTO events VALUES(?,?,?,?,?,?)");
+
+    // One denial each for 1,001 questions, a millisecond apart, the last question newest.
+    for (let index = 0; index <= 1000; index++) {
+      const id = randomUUID();
+      const observedAt = new Date(Date.parse(at) + index).toISOString();
+
+      insert.run(
+        id,
+        observedAt,
+        JSON.stringify({
+          id,
+          observedAt,
+          type: "dns",
+          source: "resolver-gate",
+          instanceId,
+          question: `name-${index}.example.com`,
+          ruleId: null,
+          details: {
+            outcome: "policy-denied",
+            queryType: "A",
+            clientIp: "10.22.241.10",
+          },
+        }),
+        "dns",
+        instanceId,
+        null,
+      );
+    }
+
+    const to = "2026-10-10T00:01:00.000Z";
+
+    const read = await reads.monitor(
+      at,
+      to,
+      {},
+      policy,
+      status,
+      Date.parse(to),
+    );
+
+    expect(read.dnsDenials).toHaveLength(1000);
+    expect(read.dnsDenials[0]?.question).toBe("name-1000.example.com");
+    expect(read.dnsDenials.at(-1)?.question).toBe("name-1.example.com");
+    expect(read.dnsDenialsLimited).toBe(true);
+  });
   it("counts blocked samples per recorded rule and returns waiting reviews for listed services", async () => {
     const { database, reads } = fixture();
 

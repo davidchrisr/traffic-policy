@@ -1006,8 +1006,23 @@ Within the 1,000-service listing, services with traffic come first and services
 with only drops follow, so a scan cannot push measured traffic out. When the
 last listed service has no traffic, every cut service has only drops, so Monitor
 says so without marking its sums partial; gateways never report traffic of zero
-bytes. Drops with no instance stay under unregistered drops, and denied DNS
-lookups are not listed as Monitor rows.
+bytes. Drops with no instance stay under unregistered drops.
+
+Monitor lists denied DNS lookups under their instance as hostname rows of their
+registrable domain, beside names observed in traffic, from the retained DNS
+events, so they share the DNS allocation and leave with it. A partial index on
+denial time lets the read skip other events. It groups the newest 5,000 denials
+in the period into at most 1,000 questions, newest first, and flags the listing
+when either limit leaves some out. The gateway records a client's denied name at
+most once a minute while the same decision denies it, so a row counts recorded
+denials, not every lookup. Lookups the gateway counted without recording each
+one are not listed. A name's decision combines its services, decided by name,
+with its lookups, decided for each of the instance's scope paths. Like a
+service, a lookup waits for review while the catch-all denies it and its DNS
+Request is open. A lookup's decision is what the rules decide for that name, not
+whether the gateway answered it: in `before-approval` mode the gateway answers
+before approval, and the rules still decide the name's traffic. The DNS root has
+no domain and is listed as its own name; its Allow/Block opens a rule with Any.
 
 The inspector summarizes retained events only for a selected instance, and only
 when the request asks for it: on a scope, period, or explicit refresh change,

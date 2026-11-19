@@ -163,11 +163,14 @@ layouts scroll the list with the rest of the Monitor pane. Selection updates
 totals, the chart, and inspector, and the selected row shows its selected state.
 When services with traffic may be cut from the roster, label sums as covering
 visible services; when only services with drops are cut, say so without that
-label. Selection totals and timeline cover the complete selection. Below the
-timeline, an Unregistered drops section appears when the period has any: a
-field-help line with the client-interface and upstream packet counts, then
-compact rows of the newest samples with time, source → destination in monospace,
-and service and side in muted text.
+label. Selection totals and timeline cover the complete selection. A denied
+lookup's name joins its domain's hostnames like an observed name, with its
+denied lookup count and last time in muted text; a name with only denied lookups
+has no traffic to expand or inspect. Below the timeline, an Unregistered drops
+section appears when the period has any: a field-help line with the
+client-interface and upstream packet counts, then compact rows of the newest
+samples with time, source → destination in monospace, and service and side in
+muted text.
 
 Refreshes preserve selection and editor drafts. New scope totals and new-period
 lists remain loading or unavailable until matching measurements arrive. A failed
@@ -317,8 +320,10 @@ Use Check for Allow and Ban for Block in Monitor, Rules, Requests, and the
 catalog. Keep accessible Allow/Block names alongside green/red status colors.
 Monitor rows and inspector rule rows show the pair as Ban then Check, 24px
 square buttons on one grey fill, with the current decision in the icon colors:
-Check green for allowed, Ban red for blocked, Ban amber while waiting for
-review, and both grey when services differ or the outcome depends on DNS. A pair
+Check green when a rule allows, Ban red when a rule blocks, Ban amber while the
+Settings catch-all blocks and a review is open, and both grey when only the
+catch-all decides, services differ, or the outcome depends on DNS. A service a
+built-in gateway accept admits shows a locked pair with the Check green. A pair
 without measured traffic is dimmed. Its accessible name states the decision in
 words; it has no hover tooltip.
 

@@ -11,6 +11,7 @@ import type {
 } from "@traffic-policy/contracts/dashboard";
 import {
   compareRules,
+  decideDns,
   decideTraffic,
   entryContext,
   isCatchAll,
@@ -69,7 +70,20 @@ function pathsOf(tree: ScopeTree, instanceId: string): ScopeEntry[][] {
   return paths ? [paths[4], paths[6]] : [[], []];
 }
 
-export type DecisionState = "allow" | "block" | "waiting" | "varies";
+// A row's current decision: "allow" and "block" when a rule of the user's decides it, "default"
+// when only the Settings catch-all does, "waiting" while that catch-all blocks it and a review is
+// open, and "varies" when parts of it are decided differently.
+export type DecisionState =
+  "allow" | "block" | "waiting" | "varies" | "default";
+
+// Whether the Settings catch-all, not a rule of the user's, decides. Every direction has one, so
+// a missing winner is the catch-all too.
+const byDefault = (winner: Rule | null | undefined) =>
+  !winner || isCatchAll(winner);
+
+// What the pair shows for one rule's decision.
+const ruleColor = (winner: Rule | null | undefined) =>
+  byDefault(winner) ? "default" : winner!.action;
 
 export interface ServiceDecision extends TrafficDecision {
   state: DecisionState;
@@ -227,7 +241,7 @@ export function reviewKeys(reviews: MonitorSnapshot["reviews"]): Set<string> {
 }
 
 // Current desired policy for one observed service. A row waits for review only while the
-// catch-all decides it and a review request is open; outcomes that depend on DNS or differ between
+// Settings catch-all blocks it and a review request is open; outcomes that depend on DNS or differ between
 // the instance's scope paths in the peer's family vary. With the gateway's endpoint, a service with the gateway
 // is decided as the gateway's own: by Gateway peer rules, or by an accept that precedes them.
 export function decideService(
@@ -278,6 +292,11 @@ export function decideService(
 
   const action = (winner: Rule | null) => winner?.action ?? "block";
 
+  // Paths differ when they would show different decisions: another action, or a rule of the
+  // user's on one and the catch-all on the other.
+  const sameDecision = (left: Rule | null, right: Rule | null) =>
+    action(left) === action(right) && byDefault(left) === byDefault(right);
+
   const conditions = (rules: Rule[]) => rules.map((rule) => rule.id).join(",");
 
   const exceptions = others.flatMap((entry) => {
@@ -290,24 +309,26 @@ export function decideService(
       name,
     );
 
-    return action(winner) === action(decision.winner) &&
+    return sameDecision(winner, decision.winner) &&
       conditions(dns) === conditions(decision.dns)
       ? []
       : [{ address: entry.network, winner, dns }];
   });
 
-  const ruled: DecisionState =
-    decision.dns.length || exceptions.length
-      ? "varies"
-      : !decision.winner
-        ? "block"
-        : isCatchAll(decision.winner) && reviews.has(reviewKey(service))
-          ? "waiting"
-          : decision.winner.action;
+  const varies = decision.dns.length > 0 || exceptions.length > 0;
 
-  // A conditional accept matters only where rules would not allow the service anyway.
-  if (ruled === "allow") builtIn = null;
-  const state = builtIn ? "varies" : ruled;
+  // A conditional accept matters only where rules, the catch-all included, would not allow the
+  // service anyway.
+  if (!varies && action(decision.winner) === "allow") builtIn = null;
+
+  const state: DecisionState =
+    builtIn || varies
+      ? "varies"
+      : byDefault(decision.winner) &&
+          action(decision.winner) === "block" &&
+          reviews.has(reviewKey(service))
+        ? "waiting"
+        : ruleColor(decision.winner);
 
   return {
     ...decision,
@@ -317,6 +338,38 @@ export function decideService(
     exceptions,
     builtIn,
   };
+}
+
+// Current desired policy for the instance's lookups of `question`, decided once per scope path of
+// the instance; paths that decide differently vary. Like a service, a lookup waits for review only
+// while the Settings catch-all denies it and its DNS Request is open.
+export function decideLookup(
+  rules: Rule[],
+  instances: Instance[],
+  ruleSets: RuleSet[],
+  instanceId: string,
+  question: string,
+  review: boolean,
+  now = Date.now(),
+): DecisionState | null {
+  const tree = policyTree(instances, rules, ruleSets);
+
+  return combineStates(
+    pathsOf(tree, instanceId)
+      .flat()
+      .map((entry) => {
+        const { allowed, catchAll } = decideDns(
+          rules,
+          entryContext(tree, entry),
+          question,
+          now,
+        );
+
+        if (!catchAll) return allowed ? "allow" : "block";
+
+        return !allowed && review ? "waiting" : "default";
+      }),
+  );
 }
 
 // Why each refused rule does not decide the decision's traffic.
@@ -349,6 +402,10 @@ export function stateDescription(
         "Blocked by the catch-all and waiting for review",
         decision,
       );
+    case "default":
+      return decision
+        ? withRefusals(capitalize(outcome(decision.winner)), decision)
+        : "Decided by the catch-all";
     case "varies": {
       if (!decision) return "Services have different current decisions";
 
@@ -377,6 +434,78 @@ export function stateDescription(
           : capitalize(state === "allow" ? "allowed" : "blocked");
   }
 }
+
+// A decision for services. A single service explains its own decision; services the catch-all
+// alone decides say what it does when it does the same for all of them.
+export function servicesDescription(
+  state: DecisionState | null,
+  decisions: (ServiceDecision | undefined)[],
+): string {
+  if (decisions.length === 1) return stateDescription(state, decisions[0]);
+
+  const actions = new Set(
+    decisions.map((decision) => decision?.winner?.action ?? "block"),
+  );
+
+  return state === "default" && actions.size === 1
+    ? `${actions.has("allow") ? "Allowed" : "Blocked"} by the catch-all`
+    : stateDescription(state);
+}
+
+// The state of a row with services and denied lookups, with its description: services explain
+// themselves when they decide the whole row, and a part that varies alone explains itself. The
+// catch-all may allow lookups while it blocks services, so a row it decides alone names no action.
+export function rowDescription(
+  decisions: (ServiceDecision | undefined)[],
+  lookups: (DecisionState | undefined)[],
+) {
+  const services = combineStates(decisions.map((decision) => decision?.state));
+  const lookupState = combineStates(lookups);
+
+  const state = combineStates([
+    services ?? undefined,
+    lookupState ?? undefined,
+  ]);
+
+  const description = () => {
+    if (!lookups.length) return servicesDescription(state, decisions);
+
+    if (!decisions.length) return lookupDescription(state, lookups.length);
+
+    if (state === "default") return stateDescription(state);
+
+    if (state !== "varies") return servicesDescription(state, decisions);
+
+    if (services === "varies" && lookupState !== "varies")
+      return servicesDescription(services, decisions);
+
+    if (lookupState === "varies" && services !== "varies")
+      return lookupDescription(lookupState, lookups.length);
+
+    return "Services and lookups are decided differently";
+  };
+
+  return { state, description: description() };
+}
+
+// Rules cannot change a service the gateway accepts before them, so its pair locks on Allow. A rule
+// for a wider scope can change other traffic, so only a single service locks.
+export const builtInLock = (decision: ServiceDecision | undefined) =>
+  decision?.builtIn && decision.state === "allow"
+    ? "Built into the gateway"
+    : null;
+
+// A decision for the lookups of one or more names: one name varies only across the instance's
+// addresses.
+export const lookupDescription = (
+  state: DecisionState | null,
+  names: number,
+) =>
+  state !== "varies"
+    ? stateDescription(state)
+    : names > 1
+      ? "Lookups have different current decisions"
+      : "Decided differently for some addresses of the instance";
 
 const builtInText = ({ name, condition }: BuiltIn) =>
   `Allowed ${condition ? `${condition} ` : ""}by the built-in ${name} rule`;

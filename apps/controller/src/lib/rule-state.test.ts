@@ -1,11 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { ruleSchema, type Rule } from "@traffic-policy/contracts";
 import {
+  builtInLock,
   combineStates,
+  decideLookup,
   decideService,
   inspectorBuiltIns,
   inspectorRules,
+  lookupDescription,
   reviewKey,
+  rowDescription,
+  servicesDescription,
   stateDescription,
 } from "./rule-state.ts";
 
@@ -56,6 +61,74 @@ const service = {
 };
 
 describe("Monitor rule state", () => {
+  it("decides a lookup by name for every address path of the instance", () => {
+    const catchAll = rule();
+
+    const named = rule({
+      action: "allow",
+      direction: "outgoing",
+      instanceId,
+      peer: { kind: "hostname", value: "proof.example" },
+    });
+
+    const lookup = (
+      rules: Rule[],
+      question: string,
+      owners = instances,
+      review = false,
+    ) => decideLookup(rules, owners, [], instanceId, question, review, now);
+
+    // Only the Settings catch-all decides: no rule of the user's.
+    expect(lookup([catchAll], "proof.example")).toBe("default");
+    expect(lookup([catchAll, named], "proof.example")).toBe("allow");
+    expect(lookup([catchAll, named], "other.example")).toBe("default");
+    // A hostname rule cannot match the root question.
+    expect(lookup([catchAll, named], ".")).toBe("default");
+    // An Allow catch-all is the default too.
+    expect(
+      lookup([rule({ action: "allow" })], "proof.example", instances, true),
+    ).toBe("default");
+    expect(lookup([catchAll], "proof.example", [])).toBeNull();
+
+    // An open DNS Request waits only while the catch-all denies the name.
+    expect(lookup([catchAll], "proof.example", instances, true)).toBe(
+      "waiting",
+    );
+    expect(lookup([catchAll, named], "proof.example", instances, true)).toBe(
+      "allow",
+    );
+
+    const blockNamed = rule({
+      instanceId,
+      direction: "outgoing",
+      peer: { kind: "hostname", value: "proof.example" },
+    });
+
+    expect(
+      lookup([catchAll, blockNamed], "proof.example", instances, true),
+    ).toBe("block");
+
+    // A High-priority global Block is a rule of the user's, not the Settings catch-all.
+    const high = rule({ priority: "high" });
+
+    expect(lookup([catchAll, high], "proof.example", instances, true)).toBe(
+      "block",
+    );
+
+    // An address rule inside the instance decides its own path.
+    const address = rule({
+      action: "allow",
+      direction: "outgoing",
+      subject: { kind: "address", value: "10.22.241.11" },
+      peer: { kind: "hostname", value: "proof.example" },
+    });
+
+    expect(
+      lookup([catchAll, address], "proof.example", [
+        { ...instances[0]!, addresses: ["10.22.241.0/24"] },
+      ]),
+    ).toBe("varies");
+  });
   it("waits for review only while the catch-all decides a reviewed service", () => {
     const catchAll = rule();
 
@@ -70,7 +143,20 @@ describe("Monitor rule state", () => {
         undefined,
         now,
       )?.state,
-    ).toBe("block");
+    ).toBe("default");
+    // An Allow catch-all is the default too, and allowed traffic never waits.
+    expect(
+      decideService(
+        [rule({ action: "allow" })],
+        instances,
+        [],
+        [],
+        new Set([reviewKey(service)]),
+        service,
+        undefined,
+        now,
+      )?.state,
+    ).toBe("default");
     expect(
       decideService(
         [catchAll],
@@ -101,6 +187,20 @@ describe("Monitor rule state", () => {
         now,
       )?.state,
     ).toBe("allow");
+
+    // A High-priority global Block is a rule of the user's: it is red, not waiting.
+    expect(
+      decideService(
+        [catchAll, rule({ priority: "high" })],
+        instances,
+        [],
+        [],
+        new Set([reviewKey(service)]),
+        service,
+        undefined,
+        now,
+      )?.state,
+    ).toBe("block");
   });
   it("varies on IP rows that depend on DNS and decides name rows by name", () => {
     const named = rule({
@@ -165,6 +265,10 @@ describe("Monitor rule state", () => {
     expect(decision?.state).toBe("varies");
     expect(stateDescription("varies", decision)).toMatch(
       /^Allowed by .+, except blocked by .+ for 10\.22\.241\.10\.$/,
+    );
+    // A lookup that agrees keeps the service's own explanation.
+    expect(rowDescription([decision ?? undefined], ["block"]).description).toBe(
+      stateDescription("varies", decision),
     );
     // The inspector lists the rule that decides the exception too.
     expect(
@@ -234,7 +338,7 @@ describe("Monitor rule state", () => {
       { ...nested[1]!, addresses: ["10.1.0.2", "fd00::2"] },
     ];
 
-    expect(decide("10.22.242.20", outside)?.state).toBe("block");
+    expect(decide("10.22.242.20", outside)?.state).toBe("default");
     expect(decide("2001:db8::20", outside)?.state).toBe("allow");
   });
   it("ignores an instance path that its address rules cover entirely", () => {
@@ -328,7 +432,7 @@ describe("Monitor rule state", () => {
 
     expect(decide([rule(), ssh], toGateway)?.state).toBe("allow");
     // Without the gateway's addresses, the address is an ordinary peer.
-    expect(decide([rule(), ssh], toGateway, null)?.state).toBe("block");
+    expect(decide([rule(), ssh], toGateway, null)?.state).toBe("default");
 
     const lookup = decide([rule()], { ...toGateway, protocol: 17, port: 5353 });
 
@@ -336,6 +440,8 @@ describe("Monitor rule state", () => {
     expect(stateDescription("allow", lookup)).toBe(
       "Allowed by the built-in DNS rule",
     );
+    // Rules cannot change the accepted lookup, so its pair locks on Allow.
+    expect(builtInLock(lookup ?? undefined)).toBe("Built into the gateway");
 
     // DHCP is accepted only from the protocol's port, which Monitor does not record.
     const dhcp = decide([rule()], { ...toGateway, protocol: 17, port: 67 });
@@ -344,6 +450,8 @@ describe("Monitor rule state", () => {
     expect(stateDescription("varies", dhcp)).toBe(
       "Allowed from port 68 by the built-in DHCP rule, otherwise blocked by the catch-all.",
     );
+    // A conditional accept leaves the rest to the rules, so it does not lock.
+    expect(builtInLock(dhcp ?? undefined)).toBeNull();
 
     // No rule decides the lookup, so the inspector names the accept instead, once for each accept.
     expect(inspectorRules([lookup])).toEqual([]);
@@ -369,6 +477,16 @@ describe("Monitor rule state", () => {
       })?.builtIn,
     ).toBeNull();
 
+    // An Allow catch-all admits DHCP anyway, so the conditional accept does not make it vary.
+    const allowed = decide([rule({ action: "allow" })], {
+      ...toGateway,
+      protocol: 17,
+      port: 67,
+    });
+
+    expect(allowed?.builtIn).toBeNull();
+    expect(allowed?.state).toBe("default");
+
     // The controller link is accepted for the controller's addresses only.
     const management = (addresses: string[]) =>
       decideService(
@@ -387,7 +505,7 @@ describe("Monitor rule state", () => {
       "Allowed for 10.22.240.20 by the built-in controller link rule, otherwise blocked by the catch-all.",
     );
     expect(management(["10.22.240.20"])?.state).toBe("allow");
-    expect(management(["10.22.241.10"])?.state).toBe("block");
+    expect(management(["10.22.241.10"])?.state).toBe("default");
 
     // The gateway may be a DHCP client of an instance, in either IP version.
     for (const [port, from] of [
@@ -424,6 +542,71 @@ describe("Monitor rule state", () => {
     expect(combineStates(["allow", "allow"])).toBe("allow");
     expect(combineStates(["allow", "block"])).toBe("varies");
     expect(combineStates(["block", "waiting"])).toBe("varies");
+    // A row the catch-all decides beside one a rule decides varies, even when both block.
+    expect(combineStates(["default", "block"])).toBe("varies");
+    expect(combineStates(["default", "default"])).toBe("default");
+    expect(stateDescription("default")).toBe("Decided by the catch-all");
+
+    // Services the catch-all alone decides say what it does when it does the same for all.
+    const byCatchAll = (rules: Rule[]) =>
+      [18080, 22].map(
+        (port) =>
+          decideService(
+            rules,
+            instances,
+            [],
+            [],
+            new Set(),
+            { ...service, port },
+            undefined,
+            now,
+          ) ?? undefined,
+      );
+
+    expect(servicesDescription("default", byCatchAll([rule()]))).toBe(
+      "Blocked by the catch-all",
+    );
+    expect(
+      servicesDescription("default", byCatchAll([rule({ action: "allow" })])),
+    ).toBe("Allowed by the catch-all");
+
+    // A row with services and lookups explains its services when they decide it alike, and
+    // says when the two disagree.
+    const [single] = byCatchAll([
+      rule(),
+      rule({ instanceId, action: "allow", direction: "outgoing" }),
+    ]);
+
+    expect(rowDescription([single], []).state).toBe("allow");
+    // An agreeing lookup keeps the service's own explanation.
+    expect(rowDescription([single], ["allow"])).toEqual(
+      rowDescription([single], []),
+    );
+    expect(rowDescription([single], ["waiting"])).toEqual({
+      state: "varies",
+      description: "Services and lookups are decided differently",
+    });
+
+    // The catch-all may block the services and allow the lookups, so it names no action.
+    const [blocked] = byCatchAll([rule()]);
+
+    expect(rowDescription([blocked], ["default"])).toEqual({
+      state: "default",
+      description: "Decided by the catch-all",
+    });
+
+    // Lookups have no services.
+    expect(lookupDescription("varies", 1)).toBe(
+      "Decided differently for some addresses of the instance",
+    );
+    expect(lookupDescription("varies", 2)).toBe(
+      "Lookups have different current decisions",
+    );
+    // Lookups that vary under services that agree explain the lookups.
+    expect(rowDescription([single], ["allow", "default"])).toEqual({
+      state: "varies",
+      description: "Lookups have different current decisions",
+    });
   });
   it("lists deciding rules first and equally specific rules with the reason they have no effect", () => {
     const catchAll = rule();
@@ -506,8 +689,8 @@ describe("Monitor rule state", () => {
       now,
     );
 
-    expect(decision?.state).toBe("block");
-    expect(stateDescription("block", decision)).toBe(
+    expect(decision?.state).toBe("default");
+    expect(stateDescription("default", decision)).toBe(
       "Blocked by the catch-all. nas.home resolves to 192.168.1.5, which is not a public address, so nas.home does not apply. Add the address to the rule's networks for it to apply.",
     );
     expect(

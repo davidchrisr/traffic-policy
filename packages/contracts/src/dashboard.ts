@@ -223,6 +223,27 @@ export const monitorSnapshotSchema = z
       .strict()
       .nullable(),
     reviews: z.array(monitorReviewSchema),
+    // Lookups the gateway denied for active instances in the period, one row per instance and
+    // question, newest first, with the newest denial's query type, the question's registrable
+    // domain like `names`, and whether its DNS Request is open for review. Rows group the newest
+    // 5,000 retained denials, at most 1,000 rows; dnsDenialsLimited is set when either limit left
+    // some out. Only the instance filter applies.
+    dnsDenials: z
+      .array(
+        z
+          .object({
+            instanceId: z.string().uuid(),
+            question: dnsQuestionNameSchema,
+            domain: nameSchema.nullable(),
+            review: z.boolean(),
+            queryType: z.string().min(1).max(32),
+            lookups: z.number().int().min(1),
+            lastAt: instantSchema,
+          })
+          .strict(),
+      )
+      .max(1000),
+    dnsDenialsLimited: z.boolean(),
     rules: z.array(ruleSchema),
     ruleSets: z.array(ruleSetSchema),
     // Settings localNetworks, which hostname and domain rules refuse as DNS answers.
