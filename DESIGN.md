@@ -166,11 +166,14 @@ visible services; when only services with drops are cut, say so without that
 label. Selection totals and timeline cover the complete selection. A denied
 lookup's name joins its domain's hostnames like an observed name, with its
 denied lookup count and last time in muted text; a name with only denied lookups
-has no traffic to expand or inspect. Below the timeline, an Unregistered drops
-section appears when the period has any: a field-help line with the
-client-interface and upstream packet counts, then compact rows of the newest
-samples with time, source → destination in monospace, and service and side in
-muted text.
+has no traffic to expand or inspect. A name observed on an IP that carries
+several names includes that IP's traffic and shows a Shared IP badge on the
+name, its domain, and the IP's row under it; that row only links to the IP's row
+under IP addresses, which holds its services and actions. Below the timeline, an
+Unregistered drops section appears when the period has any: a field-help line
+with the client-interface and upstream packet counts, then compact rows of the
+newest samples with time, source → destination in monospace, and service and
+side in muted text.
 
 Refreshes preserve selection and editor drafts. New scope totals and new-period
 lists remain loading or unavailable until matching measurements arrive. A failed

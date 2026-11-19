@@ -52,6 +52,7 @@
     monitorSnapshotSchema,
     rulesSnapshotSchema,
   } from "@traffic-policy/contracts/dashboard";
+  import { Badge } from "#lib/components/ui/badge/index.ts";
   import { Button } from "#lib/components/ui/button/index.ts";
   import { Input } from "#lib/components/ui/input/index.ts";
   import TrafficPeriodPicker from "#lib/components/TrafficPeriodPicker.svelte";
@@ -405,6 +406,29 @@
     );
   }
 
+  // Decisions for name rows: their own IPs by name, and shared IPs, counted once, by their services
+  // alone, since a name rule cannot single out one name's traffic on a shared IP.
+  function hostDecisions(
+    hosts: {
+      name: string;
+      peers: { services: (typeof roster)[number][] }[];
+      sharedPeers: { key: string; services: (typeof roster)[number][] }[];
+    }[],
+  ) {
+    const shared = new Map(
+      hosts.flatMap((host) =>
+        host.sharedPeers.map((peer) => [peer.key, peer] as const),
+      ),
+    );
+
+    return [
+      ...hosts.flatMap((host) => nameDecisions(host.peers, host.name)),
+      ...serviceDecisions(
+        [...shared.values()].flatMap((peer) => peer.services),
+      ),
+    ];
+  }
+
   const selectionDecisions = $derived.by(() => {
     if (!selectedInstance) return [];
 
@@ -426,7 +450,7 @@
               .flatMap((domain) => domain.hosts)
               .filter((host) => host.name === nameScope.name);
 
-      return hosts.flatMap((host) => nameDecisions(host.peers, host.name));
+      return hostDecisions(hosts);
     }
 
     return serviceDecisions(
@@ -463,10 +487,19 @@
   );
 </script>
 
+{#snippet sharedMarker()}<Badge
+    variant="outline"
+    class="ml-2 align-middle"
+    title="Includes traffic of other names on a shared IP">Shared IP</Badge
+  >{/snippet}
+
+<!-- Under a name, a shared IP only references its row under IP addresses, which holds its services
+     and actions. -->
 {#snippet peerRows(
   peers: ((typeof destinations)[number] & { names?: string[] })[],
   instanceName: string,
   scale: bigint,
+  shared = false,
 )}
   {#each peers as peer (peer.key)}
     {@const peerState = rowDescription(serviceDecisions(peer.services), [])}
@@ -477,6 +510,8 @@
       <Button
         variant="ghost"
         size="icon"
+        class={shared ? "invisible" : undefined}
+        disabled={shared}
         aria-label={`${expandedPeers.includes(peer.key) ? "Collapse" : "Expand"} destination ${peer.peerIp}`}
         aria-expanded={expandedPeers.includes(peer.key)}
         onclick={() => expandPeer(peer.key)}
@@ -500,7 +535,7 @@
               kind="gateway"
             />
             <span class="muted text-xs">{peer.peerIp}</span
-            >{:else}{peer.peerIp}{/if}</span
+            >{:else}{peer.peerIp}{/if}{#if shared}{@render sharedMarker()}{/if}</span
         >{#if peer.names?.length}<span
             class="muted text-xs"
             title={peer.names.length > 2 ? peer.names.join(", ") : undefined}
@@ -521,33 +556,35 @@
           {scale}
         />
       </div>
-      <div class="monitor-actions">
-        <RuleDecision
-          state={peerState.state}
-          scope={`destination ${peer.peerIp}`}
-          description={peerState.description}
-          onallow={() =>
-            create(
-              "allow",
-              peer.instanceId,
-              undefined,
-              peer.peerIp,
-              undefined,
-              peerDirection(peer.services),
-            )}
-          onblock={() =>
-            create(
-              "block",
-              peer.instanceId,
-              undefined,
-              peer.peerIp,
-              undefined,
-              peerDirection(peer.services),
-            )}
-        />
-      </div>
+      {#if shared}<div class="monitor-actions" aria-hidden="true">
+          <span class="rule-decision invisible h-6 w-12"></span>
+        </div>{:else}<div class="monitor-actions">
+          <RuleDecision
+            state={peerState.state}
+            scope={`destination ${peer.peerIp}`}
+            description={peerState.description}
+            onallow={() =>
+              create(
+                "allow",
+                peer.instanceId,
+                undefined,
+                peer.peerIp,
+                undefined,
+                peerDirection(peer.services),
+              )}
+            onblock={() =>
+              create(
+                "block",
+                peer.instanceId,
+                undefined,
+                peer.peerIp,
+                undefined,
+                peerDirection(peer.services),
+              )}
+          />
+        </div>{/if}
     </div>
-    {#if expandedPeers.includes(peer.key)}
+    {#if !shared && expandedPeers.includes(peer.key)}
       {#each peer.services as service (service.key)}
         {@const serviceDecision = decisions.get(service.key)}
         {@const serviceState = rowDescription([serviceDecision], [])}
@@ -738,15 +775,13 @@
                 {@const domainKey = nameKey("domain", group.id, domain.name)}
                 {@const domainState = nameState(
                   group.id,
-                  domain.hosts.flatMap((host) =>
-                    nameDecisions(host.peers, host.name),
-                  ),
+                  hostDecisions(domain.hosts),
                   domain.hosts.flatMap((host) =>
                     host.lookup ? [host.lookup] : [],
                   ),
                 )}
                 {@const domainTraffic = domain.hosts.some(
-                  (host) => host.observed,
+                  (host) => host.peers.length || host.sharedPeers.length,
                 )}
                 <div
                   class="list-row monitor-row monitor-destination"
@@ -764,7 +799,8 @@
                   >
                   {#snippet domainLabel()}<DottedName
                       value={domain.name}
-                    /><span class="block muted text-xs"
+                    />{#if domain.sharedPeers.length}{@render sharedMarker()}{/if}<span
+                      class="block muted text-xs"
                       >{domain.hosts.length}
                       {domain.hosts.length === 1
                         ? "hostname"
@@ -833,9 +869,11 @@
                       )}
                       {@const hostState = nameState(
                         group.id,
-                        nameDecisions(host.peers, host.name),
+                        hostDecisions([host]),
                         host.lookup ? [host.lookup] : [],
                       )}
+                      {@const hostTraffic =
+                        host.peers.length + host.sharedPeers.length > 0}
                       <div
                         class="list-row monitor-row monitor-destination"
                         data-selected={nameScope?.key === hostKey}
@@ -843,8 +881,8 @@
                         <Button
                           variant="ghost"
                           size="icon"
-                          class={host.peers.length ? undefined : "invisible"}
-                          disabled={!host.peers.length}
+                          class={hostTraffic ? undefined : "invisible"}
+                          disabled={!hostTraffic}
                           aria-label={`Expand hostname ${host.name}`}
                           aria-expanded={expandedNames.includes(hostKey)}
                           onclick={() => expandName(hostKey)}
@@ -854,7 +892,9 @@
                         >
                         {#snippet hostLabel()}<DottedName
                             value={host.name}
-                          />{#if host.name === "."}<span class="muted text-xs">
+                          />{#if host.sharedPeers.length}{@render sharedMarker()}{/if}{#if host.name === "."}<span
+                              class="muted text-xs"
+                            >
                               DNS root</span
                             >{/if}{#if host.lookup}<span
                               class="block muted text-xs"
@@ -865,7 +905,7 @@
                                 value={host.lookup.lastAt}
                               /></span
                             >{/if}{/snippet}
-                        {#if host.observed}<button
+                        {#if hostTraffic}<button
                             class="monitor-name"
                             aria-label={`Inspect hostname ${host.name}`}
                             aria-pressed={nameScope?.key === hostKey}
@@ -922,6 +962,12 @@
                             host.peers,
                             group.name,
                             trafficTotal(group),
+                          )}
+                          {@render peerRows(
+                            host.sharedPeers,
+                            group.name,
+                            trafficTotal(group),
+                            true,
                           )}
                         </div>{/if}
                     {/each}

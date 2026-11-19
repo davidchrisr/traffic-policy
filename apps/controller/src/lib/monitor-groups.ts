@@ -103,11 +103,16 @@ export function groupNames<
 ) {
   const domains = new Map<
       string,
-      Map<string, { peers: T[]; lookup: L | null }>
+      Map<
+        string,
+        {
+          peers: T[];
+          sharedPeers: (T & { names: string[] })[];
+          lookup: L | null;
+        }
+      >
     >(),
-    ungrouped: (T & { names: string[] })[] = [],
-    // Names observed on IPs that carry several names: their traffic stays under IP addresses.
-    shared = new Set<string>();
+    ungrouped: (T & { names: string[] })[] = [];
 
   const host = (domain: string, hostname: string) => {
     let hosts = domains.get(domain);
@@ -120,7 +125,7 @@ export function groupNames<
     let entry = hosts.get(hostname);
 
     if (!entry) {
-      entry = { peers: [], lookup: null };
+      entry = { peers: [], sharedPeers: [], lookup: null };
       hosts.set(hostname, entry);
     }
 
@@ -133,14 +138,22 @@ export function groupNames<
         name.instanceId === peer.instanceId && name.peerIp === peer.peerIp,
     );
 
-    // An IP joins a name only when exactly one name was observed for it; otherwise it is listed
-    // under IP addresses with every observed name as secondary text.
+    // An IP belongs to a name only when exactly one name was observed for it. Otherwise it is listed
+    // under IP addresses with every observed name as secondary text, and each of those names shows
+    // it as a shared IP whose traffic may belong to the other names.
     if (aliases.length !== 1) {
-      for (const alias of aliases) shared.add(alias.hostname);
-      ungrouped.push({
+      const entry = {
         ...peer,
         names: aliases.map((alias) => alias.hostname).sort(),
-      });
+      };
+
+      ungrouped.push(entry);
+
+      for (const alias of aliases)
+        host(alias.domain ?? alias.hostname, alias.hostname).sharedPeers.push(
+          entry,
+        );
+
       continue;
     }
 
@@ -157,19 +170,31 @@ export function groupNames<
       .map(([name, hosts]) => {
         const entries = [...hosts.entries()]
           .sort(([left], [right]) => left.localeCompare(right))
-          .map(([hostname, { peers: members, lookup }]) => ({
+          .map(([hostname, { peers: members, sharedPeers, lookup }]) => ({
             name: hostname,
             peers: members,
+            sharedPeers,
             lookup,
-            // Whether the name had traffic, here or under IP addresses, so it can be inspected.
-            observed: members.length > 0 || shared.has(hostname),
-            ...trafficTotals(members),
+            ...trafficTotals([...members, ...sharedPeers]),
           }));
+
+        // A shared IP of several hostnames in the domain counts once.
+        const sharedPeers = [
+          ...new Map(
+            entries
+              .flatMap((host) => host.sharedPeers)
+              .map((peer) => [peer.key, peer]),
+          ).values(),
+        ];
 
         return {
           name,
           hosts: entries,
-          ...trafficTotals(entries.flatMap((host) => host.peers)),
+          sharedPeers,
+          ...trafficTotals([
+            ...entries.flatMap((host) => host.peers),
+            ...sharedPeers,
+          ]),
         };
       }),
     ungrouped,

@@ -544,7 +544,7 @@ describe("typed dashboard reads", () => {
       ]),
     ).toEqual({ hostnames: ["busy.example"], complete: false });
   });
-  it("groups only unambiguous observed names and filters events to the selected period and service", async () => {
+  it("selects a name's own and shared IPs and filters events to the selected period and service", async () => {
     const { database, reads } = fixture();
 
     const insert = database.prepare(
@@ -630,7 +630,8 @@ describe("typed dashboard reads", () => {
       "recent",
     );
 
-    expect(domain.sentBytes).toBe("30");
+    // The shared IP of one.example.co.uk counts once, with other.example.net's traffic on it.
+    expect(domain.sentBytes).toBe("70");
     expect(domain.eventSummary!.events).toEqual([
       {
         type: "metadata",
@@ -638,7 +639,7 @@ describe("typed dashboard reads", () => {
         protocol: 6,
         port: 443,
         ruleId: null,
-        count: "2",
+        count: "4",
         lastAt: at,
       },
     ]);
@@ -653,6 +654,17 @@ describe("typed dashboard reads", () => {
     );
 
     expect(host.sentBytes).toBe("10");
+
+    const shared = await reads.monitor(
+      at,
+      to,
+      { instanceId, hostname: "other.example.net" },
+      policy,
+      status,
+      Date.parse(to),
+    );
+
+    expect(shared.sentBytes).toBe("40");
 
     const service = await reads.monitor(
       at,

@@ -990,10 +990,14 @@ defines the visual contract; this document owns system and product behavior, and
 
 Monitor groups HTTP/TLS labels by registrable domain, hostname, IP and service.
 The server bundles a pinned Public Suffix List with its license. Labels belong
-to the selected period. Only an IP with one observed hostname joins a named
-group; other IPs appear under an IP addresses node so aliases cannot duplicate
-byte totals. DNS questions do not label the resolver as the queried site. Names
-never grant access.
+to the selected period. An IP with one observed hostname belongs to that name.
+An IP with several observed hostnames appears under an IP addresses node and,
+marked as shared, under each of those names, since its traffic cannot be split
+among them. Every total counts an IP once, so sibling rows may overlap, and a
+name's selection covers the same IPs as its row. A shared IP's services are
+decided without the name, because a name rule cannot single out one name's
+traffic on a shared IP. DNS questions do not label the resolver as the queried
+site. Names never grant access.
 
 Monitor also lists services whose connections were dropped. Each blocked sample
 with an instance marks its service in a minute and an hour bucket, under the

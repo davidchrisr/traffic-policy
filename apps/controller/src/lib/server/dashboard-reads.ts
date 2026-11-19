@@ -1005,14 +1005,21 @@ export class DashboardReads {
         aliases.set(key, [...(aliases.get(key) ?? []), name]);
       }
 
-      const ips = [...aliases.values()].flatMap((values) =>
-        values.length === 1 &&
-        (!selection.domain ||
-          (values[0]!.domain ?? values[0]!.hostname) === selection.domain) &&
-        (!selection.hostname || values[0]!.hostname === selection.hostname)
-          ? [values[0]!.peerIp]
-          : [],
-      );
+      // A name's IPs include shared IPs, as in Monitor's list, so the totals match its row.
+      const ips = [
+        ...new Set(
+          [...aliases.values()].flatMap((values) =>
+            values.some(
+              (value) =>
+                (!selection.domain ||
+                  (value.domain ?? value.hostname) === selection.domain) &&
+                (!selection.hostname || value.hostname === selection.hostname),
+            )
+              ? [values[0]!.peerIp]
+              : [],
+          ),
+        ),
+      ];
 
       nameIps = ips;
       filters.push(

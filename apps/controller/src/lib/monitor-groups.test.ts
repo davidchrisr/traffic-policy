@@ -43,7 +43,7 @@ describe("Monitor destination grouping", () => {
     expect(group!.receivedBytes).toBe("18014398509481986");
     expect(group!.sentBytes).toBe("2");
   });
-  it("lists IPs with no name or several names as IP addresses with their names", () => {
+  it("lists IPs with no name or several names as IP addresses with their names, and shares the latter with each name", () => {
     const peer = {
       instanceId: "a",
       receivedBytes: "1",
@@ -78,8 +78,28 @@ describe("Monitor destination grouping", () => {
       ],
     );
 
-    expect(grouped.domains.map((domain) => domain.name)).toEqual([
-      "example.com",
+    expect(
+      grouped.domains.map(({ name, hosts }) => ({
+        name,
+        hosts: hosts.map((host) => ({
+          name: host.name,
+          peers: host.peers.map((value) => value.key),
+          shared: host.sharedPeers.map((value) => value.key),
+        })),
+      })),
+    ).toEqual([
+      {
+        name: "example.co.uk",
+        hosts: [{ name: "api.example.co.uk", peers: [], shared: ["two"] }],
+      },
+      {
+        name: "example.com",
+        hosts: [{ name: "api.example.com", peers: ["one"], shared: [] }],
+      },
+      {
+        name: "proof.example",
+        hosts: [{ name: "proof.example", peers: [], shared: ["two"] }],
+      },
     ]);
     expect(grouped.ungrouped.map(({ key, names }) => ({ key, names }))).toEqual(
       [
@@ -147,40 +167,93 @@ describe("Monitor destination grouping", () => {
       },
     ]);
   });
-  it("marks a denied name observed on a shared IP as observed, with its traffic under the IP", () => {
+  it("counts a shared IP once in each total, under every name observed on it", () => {
+    const peer = (key: string, peerIp: string, bytes: string) => ({
+      key,
+      instanceId: "a",
+      peerIp,
+      receivedBytes: bytes,
+      sentBytes: "0",
+    });
+
+    const name = (peerIp: string, hostname: string, domain: string) => ({
+      instanceId: "a",
+      peerIp,
+      hostname,
+      domain,
+    });
+
+    const peers = [
+      peer("own", "203.0.113.10", "1"),
+      peer("shared", "203.0.113.20", "10"),
+    ];
+
     const grouped = groupNames(
+      peers,
       [
-        {
-          key: "shared",
-          instanceId: "a",
-          peerIp: "203.0.113.20",
-          receivedBytes: "1",
-          sentBytes: "2",
-        },
+        name("203.0.113.10", "www.example.org", "example.org"),
+        name("203.0.113.20", "www.example.org", "example.org"),
+        name("203.0.113.20", "cdn.example.org", "example.org"),
+        name("203.0.113.20", "api.example.net", "example.net"),
       ],
-      ["www.example.org", "cdn.example.org"].map((hostname) => ({
-        instanceId: "a",
-        peerIp: "203.0.113.20",
-        hostname,
-        domain: "example.org",
-      })),
-      [
-        { question: "www.example.org", domain: "example.org" },
-        { question: "api.example.org", domain: "example.org" },
-      ],
+      [{ question: "api.example.org", domain: "example.org" }],
     );
 
-    expect(grouped.ungrouped.map((peer) => peer.key)).toEqual(["shared"]);
     expect(
-      grouped.domains[0]?.hosts.map(({ name, peers, observed }) => ({
-        name,
-        peers: peers.length,
-        observed,
+      grouped.domains.map((domain) => ({
+        name: domain.name,
+        receivedBytes: domain.receivedBytes,
+        shared: domain.sharedPeers.map((value) => value.key),
+        hosts: domain.hosts.map((host) => ({
+          name: host.name,
+          receivedBytes: host.receivedBytes,
+          peers: host.peers.map((value) => value.key),
+          shared: host.sharedPeers.map((value) => value.key),
+        })),
       })),
     ).toEqual([
-      { name: "api.example.org", peers: 0, observed: false },
-      { name: "www.example.org", peers: 0, observed: true },
+      {
+        name: "example.net",
+        receivedBytes: "10",
+        shared: ["shared"],
+        hosts: [
+          {
+            name: "api.example.net",
+            receivedBytes: "10",
+            peers: [],
+            shared: ["shared"],
+          },
+        ],
+      },
+      {
+        name: "example.org",
+        receivedBytes: "11",
+        shared: ["shared"],
+        hosts: [
+          {
+            name: "api.example.org",
+            receivedBytes: "0",
+            peers: [],
+            shared: [],
+          },
+          {
+            name: "cdn.example.org",
+            receivedBytes: "10",
+            peers: [],
+            shared: ["shared"],
+          },
+          {
+            name: "www.example.org",
+            receivedBytes: "11",
+            peers: ["own"],
+            shared: ["shared"],
+          },
+        ],
+      },
     ]);
+    expect(grouped.ungrouped.map((value) => value.key)).toEqual(["shared"]);
+    // The instance total still counts each IP once.
+    expect(trafficTotals(peers).receivedBytes).toBe("11");
   });
 });
 
