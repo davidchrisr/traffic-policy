@@ -243,15 +243,16 @@ and Failed filters with muted counts. A DNS row places the question on its first
 line, with the root question labeled DNS root, and its latest query type, such
 as `A` or `HTTPS`, below it; the inspector labels it Query type. A connection
 row places the IP above its direction and service. Keep both row types aligned
-with the same selection fill and Allow/Block pair. Long names wrap without
-moving the actions outside the row. The inspector lists Recent clients with
-their time and, for an address that is not exactly the instance's, an outline
-Allow for this address button. Needs review starts with an Unregistered hosts
-group: each row shows the address in monospace, its sampled drop count and
-newest looked-up name, and an outline Register button in place of the
-Allow/Block pair. Register opens a dialog choosing New instance or Add to an
-instance, with name and address fields, and states how many rules for exactly
-that address move to the instance.
+with the same selection fill and Allow/Block pair. The pair is amber while a row
+needs review and has no decision color while it is applying or failed. Long
+names wrap without moving the actions outside the row. The inspector lists
+Recent clients with their time and, for an address that is not exactly the
+instance's, an outline Allow for this address button. Needs review starts with
+an Unregistered hosts group: each row shows the address in monospace, its
+sampled drop count and newest looked-up name, and an outline Register button in
+place of the Allow/Block pair. Register opens a dialog choosing New instance or
+Add to an instance, with name and address fields, and states how many rules for
+exactly that address move to the instance.
 
 Rules lists the rule sets attached to a group below the group's own rules, each
 as one row: a toggle labeled From and the set's name with its rule count, an

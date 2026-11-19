@@ -234,16 +234,19 @@
     dismissed: "Dismissed",
   };
 
-  // What the Allow/Block pair shows as the request's current decision.
+  // What the Allow/Block pair shows: a request waits for review, and the rule saved for it has no
+  // color of its own while the gateway applies it.
   const decisions: Record<
-    (typeof data.requests)[number]["state"],
+    RuleRequest["state"],
     { state: DecisionState | null; description: string }
   > = {
-    "needs-review": { state: "block", description: "Blocked, needs review" },
-    applying: { state: "waiting", description: "Blocked, rule being applied" },
-    failed: { state: "block", description: "Blocked, rule failed to apply" },
+    "needs-review": {
+      state: "waiting",
+      description: "Waiting for review",
+    },
+    applying: { state: null, description: "Rule being applied" },
+    failed: { state: null, description: "Rule failed to apply" },
     resolved: { state: null, description: "Resolved" },
-    dismissed: { state: "block", description: "Blocked, dismissed" },
   };
 
   const focused = $derived(
