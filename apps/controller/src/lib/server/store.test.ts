@@ -2212,6 +2212,64 @@ describe("controller contracts and persistence", () => {
 });
 
 describe("late denials", () => {
+  it("lets a High-priority global rule decide a connection request", async () => {
+    const store = await database();
+    const instanceId = randomUUID();
+
+    try {
+      store.mutation("1", "instance-created", instanceId, (policy) => ({
+        ...policy,
+        instances: [
+          { id: instanceId, name: "Client", addresses: ["10.22.241.10"] },
+        ],
+      }));
+      store.ingest({
+        protocolVersion: 1,
+        epoch: randomUUID(),
+        sequence: "1",
+        events: [
+          {
+            ...retentionEvent(),
+            type: "blocked",
+            source: "nftables",
+            question: null,
+            instanceId,
+            direction: "outgoing",
+            peerIp: "10.22.242.99",
+            protocol: 17,
+            port: 18083,
+            ruleId: store.desired().rules[0]!.id,
+            details: {
+              clientIp: "10.22.241.10",
+              catchall: true,
+              appliedRevision: "2",
+            },
+          },
+        ],
+      });
+      expect(store.requests().requests).toMatchObject([
+        { state: "needs-review" },
+      ]);
+
+      // Only the Settings catch-all leaves a request for review; a global rule of the same shape
+      // with High priority is the user's own.
+      const high = {
+        ...store.desired().rules[0]!,
+        id: randomUUID(),
+        action: "allow" as const,
+        priority: "high" as const,
+      };
+
+      store.mutation("2", "rule-created", high.id, (value) => ({
+        ...value,
+        rules: [...value.rules, high],
+      }));
+      expect(store.requests().requests).toMatchObject([{ state: "applying" }]);
+    } finally {
+      store.close();
+    }
+  });
+
   it("do not reopen a connection request the confirmed policy decides", async () => {
     const store = await database();
     const instanceId = randomUUID();

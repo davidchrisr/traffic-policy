@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { ruleSchema, type Policy, type Rule } from "@traffic-policy/contracts";
-import { catchAllActions, isSettingsCatchAll } from "@traffic-policy/core";
+import { catchAllActions, isCatchAll } from "@traffic-policy/core";
 import { ServiceError } from "@traffic-policy/core/io";
 
 export const catchAllInputSchema = z
@@ -16,7 +16,7 @@ export type CatchAllInput = z.infer<typeof catchAllInputSchema>;
 // Settings owns the permanent catch-all, so the rule endpoints refuse to create, change, or
 // remove one.
 export function assertNotSettingsCatchAll(rule: Rule | undefined) {
-  if (rule && isSettingsCatchAll(rule))
+  if (rule && isCatchAll(rule))
     throw new ServiceError(
       400,
       "catch_all_in_settings",
@@ -38,7 +38,7 @@ export function replaceCatchAll(
     current.incoming === input.incoming
   )
     return policy;
-  const previous = policy.rules.filter(isSettingsCatchAll);
+  const previous = policy.rules.filter(isCatchAll);
 
   const wanted =
     input.outgoing === input.incoming
@@ -79,9 +79,6 @@ export function replaceCatchAll(
 
   return {
     ...policy,
-    rules: [
-      ...policy.rules.filter((rule) => !isSettingsCatchAll(rule)),
-      ...rules,
-    ],
+    rules: [...policy.rules.filter((rule) => !isCatchAll(rule)), ...rules],
   };
 }

@@ -22,7 +22,7 @@ import {
   decideDns,
   decideTraffic,
   describeRule,
-  isSettingsCatchAll,
+  isCatchAll,
   overriddenBy,
   peerLabel,
   ruleMatches,
@@ -41,6 +41,7 @@ import {
 } from "./leases.ts";
 import {
   blockCounterName,
+  blockTraceChain,
   compileNftables,
   compileDnsUpdate,
   connectionMarkScope,
@@ -186,11 +187,37 @@ const flow = flowSchema.parse({
 
 describe("Settings catch-all", () => {
   it("covers only the enabled, normal-priority, permanent global catch-all", () => {
-    expect(isSettingsCatchAll(rule())).toBe(true);
-    expect(isSettingsCatchAll(rule({ priority: "high" }))).toBe(false);
-    expect(isSettingsCatchAll(rule({ enabled: false }))).toBe(false);
-    expect(isSettingsCatchAll(rule({ expiresAt: timestamp }))).toBe(false);
-    expect(isSettingsCatchAll(rule({ instanceId: clientId }))).toBe(false);
+    expect(isCatchAll(rule())).toBe(true);
+    expect(isCatchAll(rule({ priority: "high" }))).toBe(false);
+    expect(isCatchAll(rule({ enabled: false }))).toBe(false);
+    expect(isCatchAll(rule({ expiresAt: timestamp }))).toBe(false);
+    expect(isCatchAll(rule({ instanceId: clientId }))).toBe(false);
+  });
+
+  it("treats a High-priority or temporary global rule as an ordinary rule", () => {
+    const high = rule({ priority: "high" });
+
+    expect(describeRule(high)).toBe("Any · Both directions · Any");
+    expect(describeRule(rule({ expiresAt: timestamp }))).toBe(
+      "Any · Both directions · Any",
+    );
+
+    // Its denials are its own, so the gateway does not report them for review.
+    expect(
+      decideDns([rule(), high], clientContext, "api.example.com", now),
+    ).toEqual({
+      allowed: false,
+      ruleId: high.id,
+      catchAll: false,
+    });
+
+    // Nor are its drops, which the gateway reports through the chain's suffix.
+    const chain = (value: Rule) =>
+      blockTraceChain(value, clientId, "outgoing", 4, "3");
+
+    expect(chain(rule())).toMatch(/_c$/);
+    expect(chain(high)).toMatch(/_t$/);
+    expect(chain(rule({ expiresAt: timestamp }))).toMatch(/_t$/);
   });
 
   it("reads each direction's action by rule precedence", () => {

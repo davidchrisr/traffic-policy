@@ -19,7 +19,6 @@
   } from "#lib/monitor-groups.ts";
   import {
     isCatchAll,
-    isSettingsCatchAll,
     ruleState,
     scopeKey,
     serviceLabel,
@@ -1082,7 +1081,7 @@
                 `${row.rule.action === "allow" ? "Allows" : "Blocks"} this traffic`}
               onallow={() => editRule(row.rule, "allow")}
               onblock={() => editRule(row.rule, "block")}
-              locked={isSettingsCatchAll(row.rule)
+              locked={isCatchAll(row.rule)
                 ? "Applies when no rule matches. Set in Settings."
                 : null}
             />

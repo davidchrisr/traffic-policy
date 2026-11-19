@@ -24,7 +24,7 @@
   import { RefreshRunner } from "#lib/refresh-runner.ts";
   import {
     describeRule,
-    isSettingsCatchAll,
+    isCatchAll,
     overriddenBy,
     subjectPath,
   } from "@traffic-policy/core";
@@ -407,7 +407,7 @@
 </script>
 
 {#snippet ruleRow(rule: (typeof shown)[number], nested: boolean)}
-  {@const fromSettings = isSettingsCatchAll(rule)}
+  {@const fromSettings = isCatchAll(rule)}
   {@const override = overrides.get(rule.id)}
   <div
     id={nested ? undefined : `rule-${rule.id}`}
@@ -677,7 +677,7 @@
             <dd>{focused.reason}</dd>
           </div>{/if}
       </dl>
-      {#if isSettingsCatchAll(focused)}<p class="muted mt-6 text-sm">
+      {#if isCatchAll(focused)}<p class="muted mt-6 text-sm">
           Applies when no rule matches. <a
             class="link-subtle"
             href="/settings#settings-catch-all">Change it in Settings</a

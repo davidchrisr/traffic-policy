@@ -523,22 +523,14 @@ export function describeRule(
     : `${subjectLabel(rule.subject, instances, ruleSets)} · ${directionLabels[rule.direction]} · ${ruleScopeLabel(rule)}`;
 }
 
-export function isCatchAll(
-  rule: Pick<Rule, "subject" | "peer" | "protocol" | "ports">,
-): boolean {
+// The catch-all that Settings owns: a permanent, enabled, normal-priority global rule for any
+// traffic. A temporary, disabled, or High-priority rule of that shape is an ordinary rule.
+export function isCatchAll(rule: Rule): boolean {
   return (
     rule.subject.kind === "global" &&
     rule.peer.kind === "any" &&
     rule.protocol === null &&
-    rule.ports === null
-  );
-}
-
-// The catch-all that Settings owns: permanent, enabled, normal priority, and global. A
-// temporary, disabled, or High-priority catch-all stays an ordinary rule.
-export function isSettingsCatchAll(rule: Rule): boolean {
-  return (
-    isCatchAll(rule) &&
+    rule.ports === null &&
     rule.icmpType === null &&
     rule.enabled &&
     rule.priority === "normal" &&
@@ -554,7 +546,7 @@ export function catchAllActions(rules: Rule[]) {
     rules
       .filter(
         (rule) =>
-          isSettingsCatchAll(rule) &&
+          isCatchAll(rule) &&
           (rule.direction === direction || rule.direction === "both"),
       )
       .sort(compareRules)
