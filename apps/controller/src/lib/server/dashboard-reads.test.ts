@@ -62,6 +62,8 @@ function fixture() {
   database.exec(`CREATE TABLE requests(id TEXT PRIMARY KEY,instance_id TEXT,direction TEXT,peer_ip TEXT,protocol INTEGER,port INTEGER,attempts TEXT,first_at TEXT,last_at TEXT,rule_id TEXT,state TEXT,clients TEXT);
  CREATE TABLE dns_requests(id TEXT PRIMARY KEY,instance_id TEXT,question TEXT,query_type TEXT,attempts TEXT,first_at TEXT,last_at TEXT,rule_id TEXT,state TEXT,clients TEXT);
  CREATE TABLE host_requests(client_ip TEXT PRIMARY KEY,attempts TEXT,first_at TEXT,last_at TEXT,destinations TEXT,names TEXT,dismissed_at TEXT);
+ CREATE TABLE request_queue(view TEXT PRIMARY KEY,revision INTEGER NOT NULL);
+ INSERT INTO request_queue VALUES('main',0),('dismissed',0);
  CREATE TABLE conditions(code TEXT,message TEXT,first_at TEXT,last_at TEXT,occurrences TEXT,recovered_at TEXT);
  CREATE TABLE audit(id TEXT,at TEXT,actor TEXT,action TEXT,subject TEXT,details TEXT);
  CREATE TABLE events(id TEXT,at TEXT,details TEXT,type TEXT,instance_id TEXT,peer_ip TEXT,question TEXT GENERATED ALWAYS AS (json_extract(details,'$.question')) VIRTUAL,history_group TEXT GENERATED ALWAYS AS (${HISTORY_GROUP}) VIRTUAL);

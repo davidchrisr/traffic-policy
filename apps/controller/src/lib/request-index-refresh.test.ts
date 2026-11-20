@@ -32,6 +32,13 @@ function fixture() {
 }
 
 describe("request index refresh intent", () => {
+  it("does not carry a cancelled tab load into the already installed view", () => {
+    const intent = new RequestIndexRefresh();
+
+    expect(intent.request(false, true)).toBe(true);
+    expect(intent.request(false)).toBe(false);
+  });
+
   it("keeps a full refresh pending when navigation supersedes it", async () => {
     const { intent, runner, onError, queue } = fixture();
     const pending = deferred<{ queue: string[] | null }>();

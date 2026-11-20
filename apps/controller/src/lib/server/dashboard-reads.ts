@@ -219,6 +219,7 @@ export class DashboardReads {
     host: string | null,
     view: RequestsView,
     page: RequestReference[] | "index" | null = null,
+    knownQueueRevision?: string,
   ) {
     const hosts = (where: string) =>
       this.database.prepare(
@@ -228,8 +229,18 @@ export class DashboardReads {
     const visible =
       view === "dismissed" ? "state='dismissed'" : "state='needs-review'";
 
+    const queueRevision = String(
+      this.database
+        .prepare(
+          "SELECT CAST(revision AS TEXT) AS revision FROM request_queue WHERE view=?",
+        )
+        .get(view)!.revision,
+    );
+
     const queue =
-      page === null || page === "index"
+      page === null ||
+      page === "index" ||
+      (knownQueueRevision !== undefined && knownQueueRevision !== queueRevision)
         ? this.database
             .prepare(
               `SELECT id,kind,instance_id,first_at,state FROM (${requestRowsSql}) WHERE ${visible} ORDER BY time DESC,id DESC,kind DESC`,
@@ -276,6 +287,7 @@ export class DashboardReads {
     return parseDashboard(requestsSnapshotSchema, {
       view,
       queue,
+      queueRevision,
       retention: {
         pending: status.needsReview,
         limit,

@@ -414,6 +414,7 @@ export const requestPageSchema = z
     requests: z.array(requestReferenceSchema).max(REQUEST_PAGE_SIZE),
     view: requestsViewSchema,
     host: ipSchema.nullable(),
+    queueRevision: counterSchema.optional(),
   })
   .strict();
 
@@ -434,8 +435,9 @@ export const requestsSnapshotSchema = z
   .object({
     view: requestsViewSchema,
     requests: z.array(reviewRequestSchema),
-    // A new ordered index on explicit refresh; page reads keep the browser's existing index.
+    // Page reads can ask for a new index when their captured membership changes.
     queue: z.array(requestIndexEntrySchema).nullable(),
+    queueRevision: counterSchema,
     // Current rules, so the rule editor can warn when another rule overrides a new one.
     rules: z.array(ruleSchema),
     ruleSets: z.array(ruleSetSchema),

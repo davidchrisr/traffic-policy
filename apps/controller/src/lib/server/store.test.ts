@@ -137,13 +137,22 @@ describe("controller contracts and persistence", () => {
         .run("192.0.2.21", "1", firstAt, firstAt, "[]", "[]", firstAt);
       sql.exec("COMMIT");
       const snapshot = store.requests();
+      const dismissed = store.requests(null, "dismissed", "index");
       const queue = snapshot.queue!;
       expect(snapshot.requests).toHaveLength(100);
       expect(queue).toHaveLength(1122);
       expect(snapshot.retention.pending).toBe(1122);
-      const collapsed = store.requests(null, "main", []);
+
+      const collapsed = store.requests(
+        null,
+        "main",
+        [],
+        snapshot.queueRevision,
+      );
 
       expect(collapsed.requests).toEqual([]);
+      expect(collapsed.queue).toBeNull();
+      expect(collapsed.queueRevision).toBe(snapshot.queueRevision);
       expect(collapsed.status.needsReview).toBe(1122);
       expect(collapsed.retention.pending).toBe(1122);
       const references = queue.slice(100, 200).map((entry) => entry.request);
@@ -159,6 +168,10 @@ describe("controller contracts and persistence", () => {
           "UPDATE requests SET last_at='2026-10-03T00:00:00.000Z',attempts='2' WHERE id=?",
         )
         .run(references[99]![1]);
+      expect(
+        store.requests(null, "main", [], snapshot.queueRevision).queue,
+      ).toBeNull();
+      sql.exec("DELETE FROM requests WHERE id='scope-0000'");
       insert.run(
         "new-arrival",
         instanceId,
@@ -173,6 +186,19 @@ describe("controller contracts and persistence", () => {
         "needs-review",
         "[]",
       );
+      const replaced = store.requests(null, "main", [], snapshot.queueRevision);
+      expect(replaced.status.needsReview).toBe(snapshot.status.needsReview);
+      expect(replaced.queueRevision).not.toBe(snapshot.queueRevision);
+      expect(
+        store.requests(null, "dismissed", [], dismissed.queueRevision).queue,
+      ).toBeNull();
+      expect(replaced.queue).toHaveLength(queue.length);
+      expect(
+        replaced.queue?.some((entry) => entry.request[1] === "new-arrival"),
+      ).toBe(true);
+      expect(
+        replaced.queue?.some((entry) => entry.request[1] === "scope-0000"),
+      ).toBe(false);
       expect(
         store.requests(null, "main", references).requests.map((row) => row.id),
       ).toEqual(references.map((row) => row[1]));
@@ -182,6 +208,13 @@ describe("controller contracts and persistence", () => {
           "UPDATE requests SET first_at='2026-10-02T00:00:00.000Z' WHERE id='scope-0002'",
         )
         .run();
+      expect(
+        store.requests(null, "main", [], replaced.queueRevision).queue,
+      ).toContainEqual({
+        request: ["connection", "scope-0002", "2026-10-02T00:00:00.000Z"],
+        instanceId,
+        state: "needs-review",
+      });
       const revision = store.desired().revision;
 
       const result = store.clearRequests(
@@ -189,7 +222,7 @@ describe("controller contracts and persistence", () => {
         { address: "192.0.2.10", agent: "test" },
       );
 
-      expect(result).toEqual({ cleared: 1121, skipped: 1 });
+      expect(result).toEqual({ cleared: 1120, skipped: 2 });
       expect(store.desired().revision).toBe(revision);
       expect(
         sql
@@ -208,7 +241,7 @@ describe("controller contracts and persistence", () => {
       });
       expect(JSON.parse(store.history().audit[0]!.details)).toMatchObject({
         ...result,
-        counts: { connection: 1119, dns: 1, host: 1 },
+        counts: { connection: 1118, dns: 1, host: 1 },
       });
       // Clearing removes observations, not permissions or suppression: the same scope can recur.
       insert.run(
@@ -246,14 +279,15 @@ describe("controller contracts and persistence", () => {
       sql
         .prepare("INSERT INTO host_requests VALUES(?,?,?,?,?,?,?)")
         .run("192.0.2.20", "1", at, at, "[]", "[]", null);
-      const queue = store.requests().queue!;
+      const before = store.requests();
+      const queue = before.queue!;
       sql.exec(
         "CREATE TRIGGER fail_clear_audit BEFORE INSERT ON audit WHEN NEW.action='requests-cleared' BEGIN SELECT RAISE(ABORT,'forced audit failure'); END",
       );
       expect(() =>
         store.clearRequests(queue.map((entry) => entry.request)),
       ).toThrow("forced audit failure");
-      expect(store.requests().queue).toEqual(queue);
+      expect(store.requests()).toEqual(before);
       expect(store.resources().requestsUsedBytes).toBe("512");
     } finally {
       sql.close();
@@ -3758,6 +3792,14 @@ describe("subnet instances and unregistered hosts", () => {
     try {
       store.ingest(batch([dropped("10.20.0.5", "client")]));
       expect(store.status().needsReview).toBe(1);
+      const pendingRevision = store.requests().queueRevision;
+
+      const emptyDismissedRevision = store.requests(
+        null,
+        "dismissed",
+        [],
+      ).queueRevision;
+
       store.dismissHostRequest("10.20.0.5");
       expect(store.status().needsReview).toBe(0);
       expect(store.requests().retention.pending).toBe(0);
@@ -3768,6 +3810,18 @@ describe("subnet instances and unregistered hosts", () => {
         { state: "dismissed" },
       ]);
 
+      const dismissed = store.requests(
+        null,
+        "dismissed",
+        [],
+        emptyDismissedRevision,
+      );
+
+      expect(dismissed.queueRevision).not.toBe(emptyDismissedRevision);
+      expect(dismissed.queue).toMatchObject([{ state: "dismissed" }]);
+      expect(store.requests(null, "main", [], pendingRevision).queue).toEqual(
+        [],
+      );
       const [before] = store.requests(null, "dismissed").requests;
 
       // A later drop to another destination and a lookup change only the attempts and last time.
@@ -3788,11 +3842,17 @@ describe("subnet instances and unregistered hosts", () => {
       expect(store.requests(null, "dismissed").requests).toEqual([
         { ...before, attempts: "2", lastAt: later },
       ]);
+      expect(
+        store.requests(null, "dismissed", [], dismissed.queueRevision).queue,
+      ).toBeNull();
       expect(store.status().needsReview).toBe(0);
       expect(() => store.dismissHostRequest("10.20.0.5")).toThrow(
         "No host Request waits for review",
       );
       store.restoreHostRequest("10.20.0.5");
+      expect(
+        store.requests(null, "dismissed", [], dismissed.queueRevision).queue,
+      ).toEqual([]);
       expect(store.requests().requests).toMatchObject([
         { kind: "host", state: "needs-review", attempts: "2" },
       ]);

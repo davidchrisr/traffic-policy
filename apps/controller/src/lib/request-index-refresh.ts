@@ -1,11 +1,11 @@
-// Full-index refresh intent survives a cancelled or failed refresh batch.
+// An explicit refresh survives a cancelled or failed batch. A view load only needs its own index.
 export class RequestIndexRefresh {
   private pending = false;
 
-  request(required: boolean): boolean {
-    if (required) this.pending = true;
+  request(explicit: boolean, changingView = false): boolean {
+    if (explicit) this.pending = true;
 
-    return this.pending;
+    return this.pending || changingView;
   }
 
   installed(): void {

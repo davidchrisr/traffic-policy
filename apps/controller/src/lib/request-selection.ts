@@ -7,6 +7,30 @@ import {
 export const requestKey = (request: RequestReference) =>
   JSON.stringify(request);
 
+// Polls keep the order of surviving entries and append new arrivals.
+export function reconcileRequestIndex(
+  current: RequestIndexEntry[],
+  latest: RequestIndexEntry[],
+): RequestIndexEntry[] {
+  const remaining = new Map(
+    latest.map((entry) => [requestKey(entry.request), entry]),
+  );
+
+  const ordered: RequestIndexEntry[] = [];
+
+  for (const entry of current) {
+    const key = requestKey(entry.request);
+    const kept = remaining.get(key);
+
+    if (kept) {
+      ordered.push(kept);
+      remaining.delete(key);
+    }
+  }
+
+  return ordered.concat([...remaining.values()]);
+}
+
 export interface RequestGroup {
   key: string;
   instanceId: string | null;

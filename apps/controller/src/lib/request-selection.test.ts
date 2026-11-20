@@ -3,6 +3,7 @@ import type { RequestIndexEntry } from "@traffic-policy/contracts/dashboard";
 import { clearRequestsSchema } from "@traffic-policy/contracts/dashboard";
 import {
   requestKey,
+  reconcileRequestIndex,
   requestGroups,
   requestBatches,
   selectRequests,
@@ -22,6 +23,36 @@ const queue: RequestIndexEntry[] = Array.from({ length: 1120 }, (_, index) => ({
 }));
 
 describe("request selection", () => {
+  it("preserves surviving order and leaves arrivals and replacement identities unselected", () => {
+    const closed = queue[0]!;
+    const first = queue[1]!;
+    const replaced = queue[2]!;
+    const second = queue[3]!;
+
+    const replacement: RequestIndexEntry = {
+      ...replaced,
+      request: ["connection", replaced.request[1], "2026-10-02T00:00:00.000Z"],
+    };
+
+    const arrival = queue[4]!;
+    const previous = [closed, first, replaced, second];
+    const selected = selectRequests(new Set(), previous, true);
+
+    const latest = reconcileRequestIndex(previous, [
+      arrival,
+      second,
+      replacement,
+      first,
+    ]);
+
+    expect(latest).toEqual([first, second, arrival, replacement]);
+    expect(selectionState(selected, latest)).toEqual({
+      count: 2,
+      checked: false,
+      indeterminate: true,
+    });
+  });
+
   it("selects a page, an instance across pages, and the entire queue independently", () => {
     const groups = requestGroups(queue, "needs-review", {});
     const group = groups.find((entry) => entry.instanceId === instance)!;

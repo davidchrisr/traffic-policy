@@ -48,6 +48,7 @@
   import { Checkbox } from "#lib/components/ui/checkbox/index.ts";
   import {
     requestKey,
+    reconcileRequestIndex,
     requestGroups,
     requestBatches,
     type RequestGroup,
@@ -69,7 +70,9 @@
 
   interface RequestRead {
     snapshot: typeof data;
-    requested: RequestReference[];
+    navigation: RequestNavigation;
+    reloaded: boolean;
+    missing: ReadonlySet<string>;
   }
 
   let { data }: PageProps = $props();
@@ -135,16 +138,6 @@
       return group ? [{ ...group, name: definition.name }] : [];
     });
   });
-
-  const pageEntries = $derived(
-    groups
-      .filter((group) => expanded.has(group.key))
-      .flatMap((group) => group.pageEntries),
-  );
-
-  const pageKeys = $derived(
-    new Set(pageEntries.map((entry) => requestKey(entry.request))),
-  );
 
   const selection = $derived(
     queue.filter(
@@ -214,14 +207,14 @@
     peerAddress = $state<string | null>(null),
     deciding = $state<string | null>(null);
 
-  const shown = $derived(
-    ready
-      ? model.requests.filter(
-          (request) =>
-            request.state === filter &&
-            pageKeys.has(requestKey(reference(request))),
-        )
-      : [],
+  const visibleRows = $derived(
+    new Map(
+      ready
+        ? model.requests
+            .filter((request) => request.state === filter)
+            .map((request) => [requestKey(reference(request)), request])
+        : [],
+    ),
   );
 
   const stateLabels: Record<(typeof data.requests)[number]["state"], string> = {
@@ -320,43 +313,53 @@
 
   let refreshing = $state(false);
 
+  let loadedNavigation: RequestNavigation | null = null;
+
   // Installs a snapshot; a selected Request that is not in its view closes the inspector.
-  function install(next: typeof data, requested: RequestReference[] = []) {
-    const requestedKeys = new Set(requested.map(requestKey));
+  function install(
+    next: typeof data,
+    navigation?: RequestNavigation,
+    missing?: ReadonlySet<string>,
+  ) {
+    if (next.queue !== null || missing?.size) {
+      const instances = new Set(next.instances.map((instance) => instance.id));
 
-    const rows = new Map(
-      next.requests.map((request) => [requestKey(reference(request)), request]),
+      queue = (next.queue ?? queue).filter(
+        (entry) =>
+          (entry.instanceId === null || instances.has(entry.instanceId)) &&
+          !missing?.has(requestKey(entry.request)),
+      );
+      checked = new Set(selection.map((entry) => requestKey(entry.request)));
+
+      const clamped = requestGroups(queue, filter, groupPages).filter(
+        (group) => (groupPages[group.key] ?? 0) !== group.page,
+      );
+
+      if (clamped.length) {
+        const pages = {
+          ...groupPages,
+          ...Object.fromEntries(
+            clamped.map((group) => [group.key, group.page]),
+          ),
+        };
+
+        // The read plan already used the valid pages for this index.
+        if (!missing?.size && navigation?.pages === groupPages)
+          loadedNavigation = { ...navigation, pages };
+        groupPages = pages;
+      }
+    }
+
+    const previous = focused;
+
+    const kept = next.requests.find(
+      (request) =>
+        request.id === selected &&
+        (!previous ||
+          requestKey(reference(request)) === requestKey(reference(previous))),
     );
 
-    const instances = new Set(next.instances.map((instance) => instance.id));
-
-    queue = (next.queue === null ? queue : next.queue).flatMap((entry) => {
-      const key = requestKey(entry.request);
-      const row = rows.get(key);
-
-      if (
-        (entry.instanceId !== null && !instances.has(entry.instanceId)) ||
-        (requestedKeys.has(key) && !row)
-      )
-        return [];
-
-      return row ? [{ ...entry, state: row.state }] : [entry];
-    });
-
-    checked = new Set(selection.map((entry) => requestKey(entry.request)));
     model = next;
-
-    const clamped = requestGroups(queue, filter, groupPages).filter(
-      (group) => (groupPages[group.key] ?? 0) !== group.page,
-    );
-
-    if (clamped.length)
-      groupPages = {
-        ...groupPages,
-        ...Object.fromEntries(clamped.map((group) => [group.key, group.page])),
-      };
-
-    const kept = next.requests.find((request) => request.id === selected);
 
     if (
       selected !== null &&
@@ -385,12 +388,12 @@
   const indexRefresh = new RequestIndexRefresh();
 
   const runner = new RefreshRunner<RequestRead>({
-    onValue: ({ snapshot, requested }) => {
-      install(snapshot, requested);
+    onValue: ({ snapshot, navigation, reloaded, missing }) => {
+      install(snapshot, navigation, missing);
 
       if (snapshot.queue !== null) indexRefresh.installed();
 
-      if (snapshot.queue !== null && host !== null && selected === host) {
+      if (reloaded && host !== null && selected === host) {
         const linked = snapshot.requests.find(
           (request) => request.kind === "host" && request.clientIp === host,
         );
@@ -407,6 +410,15 @@
       refreshing = busy;
     },
   });
+
+  function inspect(request: Request) {
+    const changed = selected !== request.id;
+    selected = request.id;
+    inspectorOpen = true;
+
+    // Replan an in-flight read with this reference pinned, even if its page has shifted.
+    if (changed && refreshing) void refresh();
+  }
 
   // The host a Monitor link names, which every refresh keeps loading.
   const host = $derived(
@@ -458,104 +470,198 @@
     },
   ) {
     if (clearing && !reset) return Promise.resolve();
-    const query = new URLSearchParams();
-
-    if (navigation.view === "dismissed") query.set("view", "dismissed");
-
-    if (host !== null) query.set("host", host);
-    query.set("indexOnly", "true");
-
-    const search = query.toString();
     const wantedHost = host;
-    const reload = indexRefresh.request(reset || !ready);
+    const reload = indexRefresh.request(reset, model.view !== navigation.view);
     const currentQueue = queue;
+    const currentRevision = model.queueRevision;
     const focusedReference = focused ? reference(focused) : null;
 
     return runner.run(async (signal) => {
-      let index: RequestIndexEntry[] | null = null;
-      let revision: string | null = null;
+      const planPages = (index: RequestIndexEntry[]) =>
+        requestBatches(
+          requestGroups(index, navigation.state, navigation.pages),
+          navigation.expanded,
+          focusedReference,
+        );
 
-      if (reload) {
-        const next = requestsSnapshotSchema.parse(
+      const readPage = async (
+        requests: RequestReference[],
+        queueRevision?: string,
+      ) =>
+        requestsSnapshotSchema.parse(
           await api(
-            search ? `requests?${search}` : "requests",
-            "GET",
-            undefined,
+            "requests/page",
+            "POST",
+            {
+              requests,
+              view: navigation.view,
+              host: wantedHost,
+              queueRevision,
+            },
             signal,
           ),
         );
 
-        if (next.queue === null)
-          throw new Error("The request index is missing");
-        index = next.queue;
-        revision = next.status.desiredRevision;
-      }
+      const query = new URLSearchParams({
+        indexOnly: "true",
+        view: navigation.view,
+      });
 
-      const batches = requestBatches(
-        requestGroups(
-          index === null ? currentQueue : index,
-          navigation.state,
-          navigation.pages,
-        ),
-        navigation.expanded,
-        focusedReference,
-      );
+      if (wantedHost !== null) query.set("host", wantedHost);
 
-      const requested = batches.flat();
+      const concurrency = 8;
+      let plan = reload ? [] : planPages(currentQueue);
+      let batches = plan.slice(concurrency);
+      const firstWave = reload ? [[]] : plan.slice(0, concurrency);
+
+      const initial = reload
+        ? [
+            api(`requests?${query}`, "GET", undefined, signal).then(
+              (response) => requestsSnapshotSchema.parse(response),
+            ),
+          ]
+        : firstWave.map((requests, position) =>
+            readPage(requests, position === 0 ? currentRevision : undefined),
+          );
+
+      // Some sibling reads may be unneeded after replanning. Handle their failures immediately.
+      const settled = Promise.allSettled(initial);
+      const first = await initial[0]!;
+
+      if (reload && first.queue === null)
+        throw new Error("The request index is missing");
+
+      const index =
+        first.queue && !reload
+          ? reconcileRequestIndex(currentQueue, first.queue)
+          : first.queue;
 
       const responses: (typeof data)[] = [];
 
-      // Bound concurrent reads when several groups are expanded.
-      for (let start = 0; start < batches.length; start += 8) {
+      if (index === null) {
+        responses.push(first, ...(await Promise.all(initial.slice(1))));
+      } else {
+        // Reuse speculative reads only if they covered the new page in the same snapshot revision.
+        const results = await settled;
+
+        const available = new Map(
+          results.flatMap((read, position) => {
+            if (
+              read.status !== "fulfilled" ||
+              read.value.queueRevision !== first.queueRevision
+            )
+              return [];
+
+            const requests = firstWave[position]!;
+
+            const returned = new Set(
+              read.value.requests.map((row) => requestKey(reference(row))),
+            );
+
+            const survivors = requests.filter((request) =>
+              returned.has(requestKey(request)),
+            );
+
+            const covered =
+              survivors.length === requests.length
+                ? [requests]
+                : [requests, survivors];
+
+            return covered.map(
+              (batch) => [JSON.stringify(batch), read.value] as const,
+            );
+          }),
+        );
+
+        batches = [];
+        plan = planPages(index);
+
+        for (const requests of plan) {
+          const read = available.get(JSON.stringify(requests));
+
+          if (read) responses.push(read);
+          else batches.push(requests);
+        }
+      }
+
+      for (let start = 0; start < batches.length; start += concurrency) {
         responses.push(
           ...(await Promise.all(
             batches
-              .slice(start, start + 8)
-              .map(async (requests) =>
-                requestsSnapshotSchema.parse(
-                  await api(
-                    "requests/page",
-                    "POST",
-                    { requests, view: navigation.view, host: wantedHost },
-                    signal,
-                  ),
-                ),
-              ),
+              .slice(start, start + concurrency)
+              .map((requests) => readPage(requests)),
           )),
         );
       }
 
       const next = responses[responses.length - 1]!;
 
-      const expectedRevision =
-        revision === null ? next.status.desiredRevision : revision;
-
       if (
         responses.some(
-          (response) => response.status.desiredRevision !== expectedRevision,
+          (response) =>
+            response.status.desiredRevision !== first.status.desiredRevision,
         )
       )
         throw new Error("Policy changed during the request read");
 
       const rows = new Map(
         responses
-          .flatMap((response) => response.requests)
+          .flatMap((response) =>
+            response.requests.filter(
+              (request) =>
+                response === next ||
+                request.kind !== "host" ||
+                request.clientIp !== wantedHost,
+            ),
+          )
           .map((request) => [requestKey(reference(request)), request]),
       );
 
+      const missing = new SvelteSet<string>();
+
+      if (
+        responses.some(
+          (response) => response.queueRevision !== first.queueRevision,
+        )
+      ) {
+        for (const requests of plan)
+          for (const reference of requests) {
+            const key = requestKey(reference);
+
+            if (!rows.has(key)) missing.add(key);
+          }
+      }
+
       return {
-        snapshot: { ...next, requests: [...rows.values()], queue: index },
-        requested,
+        snapshot: {
+          ...next,
+          requests: [...rows.values()],
+          queue: index,
+          // A row read can see newer membership. Only advance to the revision of the index read.
+          queueRevision: first.queueRevision,
+        },
+        navigation,
+        reloaded: reload,
+        missing,
       };
     }, supersede);
   }
 
-  // Page and tab changes supersede the previous read. Polls retain the captured page identities.
+  // Page and tab changes supersede the previous read.
   $effect(() => {
     const navigation = { view, state: filter, pages: groupPages, expanded };
 
     untrack(() => {
-      void refresh(true, model.view !== navigation.view, navigation);
+      const loaded = loadedNavigation;
+      loadedNavigation = null;
+
+      if (
+        loaded?.view !== navigation.view ||
+        loaded.state !== navigation.state ||
+        loaded.pages !== navigation.pages ||
+        loaded.expanded !== navigation.expanded
+      )
+        void refresh(true, false, navigation);
     });
   });
 
@@ -583,7 +689,7 @@
       }
 
       // A load holds the main list; with Dismissed selected, load that view instead.
-      void refresh(true, model.view !== view);
+      void refresh();
     });
   });
 
@@ -768,7 +874,7 @@
         },
       );
       registering = null;
-      await refresh(true, true);
+      await refresh();
     } catch (failure) {
       registerError =
         failure instanceof Error
@@ -810,8 +916,6 @@
     const requests = selection.map((entry) => entry.request);
     clearing = true;
     clearError = "";
-    // A failed response can follow a committed clear; rebuild the index on the next read.
-    indexRefresh.request(true);
     runner.cancel();
 
     try {
@@ -822,15 +926,18 @@
       checked = new Set();
       clearOpen = false;
       clearedMessage = `Cleared ${result.cleared.toLocaleString()} ${result.cleared === 1 ? "request" : "requests"}.${result.skipped ? ` ${result.skipped.toLocaleString()} ${result.skipped === 1 ? "request had changed or was" : "requests had changed or were"} already removed.` : ""}`;
-      await refresh(true, true);
     } catch (failure) {
       clearError =
         failure instanceof Error
           ? failure.message
           : "Requests could not be cleared.";
+
+      return;
     } finally {
       clearing = false;
     }
+
+    await refresh();
   }
 
   // Opens the rule with the request's exact address added to its networks.
@@ -947,13 +1054,6 @@
             }}>Deselect all</Button
           >{/if}
       </div>{/if}
-    {#if selectable && model.status.needsReview > reviewQueue.length}<Button
-        variant="ghost"
-        size="sm"
-        disabled={clearing || refreshing}
-        onclick={() => refresh(true, true)}
-        >New requests available · Refresh</Button
-      >{/if}
     {#each groups as group (group.key)}
       {@const groupSelection = selectionState(checked, group.entries)}
       <section class="mb-4" aria-label={group.name}>
@@ -985,18 +1085,17 @@
         </div>
         {#if expanded.has(group.key)}
           {@const pageSelection = selectionState(checked, group.pageEntries)}
-          {@const groupRows = shown.filter(
-            (request) =>
-              (request.kind === "host" ? null : request.instanceId) ===
-              group.instanceId,
-          )}
+          {@const groupRows = group.pageEntries
+            .map((entry) => visibleRows.get(requestKey(entry.request)))
+            .filter((request) => request !== undefined)}
           <div class="control-row mb-2">
             {#if selectable}<Checkbox
                 id={`requests-page-${group.key}`}
                 aria-label={`Select this page for ${group.name}`}
                 checked={pageSelection.checked}
                 indeterminate={pageSelection.indeterminate}
-                disabled={clearing}
+                disabled={clearing ||
+                  groupRows.length !== group.pageEntries.length}
                 onCheckedChange={(value) => select(group.pageEntries, value)}
               /><Label for={`requests-page-${group.key}`}
                 >Select this page</Label
@@ -1039,8 +1138,7 @@
                 <button
                   class="min-w-0 flex-1 text-left"
                   onclick={() => {
-                    selected = request.id;
-                    inspectorOpen = true;
+                    inspect(request);
                   }}
                   ><span class="block break-all font-mono"
                     >{request.clientIp}</span
@@ -1089,8 +1187,7 @@
                 <button
                   class="min-w-0 flex-1 text-left"
                   onclick={() => {
-                    selected = request.id;
-                    inspectorOpen = true;
+                    inspect(request);
                   }}
                   ><span class="block wrap-anywhere"
                     ><DottedName
@@ -1393,5 +1490,5 @@
   ruleSets={model.ruleSets}
   rules={model.rules}
   revision={model.status.desiredRevision}
-  onSaved={() => refresh(true, true)}
+  onSaved={() => refresh()}
 />

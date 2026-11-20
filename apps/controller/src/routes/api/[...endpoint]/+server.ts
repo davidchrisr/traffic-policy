@@ -308,7 +308,12 @@ const handle: RequestHandler = async (event) => {
       const input = requestPageSchema.parse(await requestBody(event.request));
 
       return Response.json(
-        store().requests(input.host, input.view, input.requests),
+        store().requests(
+          input.host,
+          input.view,
+          input.requests,
+          input.queueRevision,
+        ),
       );
     }
 

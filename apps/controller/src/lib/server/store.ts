@@ -255,6 +255,15 @@ export class ControllerStore {
     this.database.exec(
       "PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=4194304;",
     );
+
+    if (
+      !this.database
+        .prepare(
+          "SELECT 1 FROM sqlite_schema WHERE name='request_queue' AND type='table'",
+        )
+        .get()
+    )
+      this.transaction(() => this.createRequestQueueSchema());
     this.reads = new DashboardReads(this.database);
 
     if (this.database.prepare("SELECT 1 FROM policy WHERE id=1").get())
@@ -263,7 +272,10 @@ export class ControllerStore {
   // Creates the schema in one transaction, so the browser and machine processes never see part of
   // it. Running processes only open initialized storage.
   private initialize() {
-    this.transaction(() => this.createSchema());
+    this.transaction(() => {
+      this.createSchema();
+      this.createRequestQueueSchema();
+    });
   }
   private createSchema() {
     const identity = this.database.prepare("PRAGMA application_id").get()!
@@ -380,14 +392,52 @@ export class ControllerStore {
       END;
     `);
   }
+  // Membership and its revision commit together, including changes made by the gateway link.
+  private createRequestQueueSchema() {
+    this.database.exec(`
+      CREATE TABLE IF NOT EXISTS request_queue (view TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+      INSERT OR IGNORE INTO request_queue VALUES('main',0),('dismissed',0);
+    `);
+
+    for (const table of [
+      "requests",
+      "dns_requests",
+      "host_requests",
+    ] as const) {
+      const changes =
+        table === "host_requests"
+          ? "client_ip, first_at, dismissed_at"
+          : "id, instance_id, first_at, state";
+
+      const membershipChanged =
+        table === "host_requests"
+          ? "OLD.client_ip IS NOT NEW.client_ip OR OLD.first_at IS NOT NEW.first_at OR (OLD.dismissed_at IS NULL) IS NOT (NEW.dismissed_at IS NULL)"
+          : "OLD.id IS NOT NEW.id OR OLD.instance_id IS NOT NEW.instance_id OR OLD.first_at IS NOT NEW.first_at OR OLD.state IS NOT NEW.state";
+
+      const viewFor = (row: "OLD" | "NEW") =>
+        table === "host_requests"
+          ? `CASE WHEN ${row}.dismissed_at IS NULL THEN 'main' ELSE 'dismissed' END`
+          : `CASE ${row}.state WHEN 'needs-review' THEN 'main' WHEN 'dismissed' THEN 'dismissed' END`;
+
+      const advance =
+        "UPDATE request_queue SET revision=revision+1 WHERE view IN";
+
+      this.database.exec(`
+        CREATE TRIGGER IF NOT EXISTS ${table}_queue_insert AFTER INSERT ON ${table} BEGIN ${advance} (${viewFor("NEW")}); END;
+        CREATE TRIGGER IF NOT EXISTS ${table}_queue_delete AFTER DELETE ON ${table} BEGIN ${advance} (${viewFor("OLD")}); END;
+        CREATE TRIGGER IF NOT EXISTS ${table}_queue_update AFTER UPDATE OF ${changes} ON ${table}
+          WHEN ${membershipChanged} BEGIN ${advance} (${viewFor("OLD")},${viewFor("NEW")}); END;
+      `);
+    }
+  }
   close() {
     this.database.close();
   }
-  // Runs work in one write transaction, or inside the caller's. The browser and machine processes
-  // share the database, so a read-then-write must not interleave with the other's writes.
-  private transaction<T>(work: () => T): T {
+  // The browser and link share the database. Use a reserved writer for read-then-write operations
+  // and a read transaction when several queries must see the same snapshot.
+  private transaction<T>(work: () => T, mode: "read" | "write" = "write"): T {
     if (this.database.isTransaction) return work();
-    this.database.exec("BEGIN IMMEDIATE");
+    this.database.exec(mode === "read" ? "BEGIN" : "BEGIN IMMEDIATE");
 
     try {
       const result = work();
@@ -2319,14 +2369,20 @@ export class ControllerStore {
     host: string | null = null,
     view: RequestsView = "main",
     page: RequestReference[] | "index" | null = null,
+    knownQueueRevision?: string,
   ) {
-    return this.reads.requests(
-      this.desired(),
-      this.status(),
-      MAX_PENDING_REQUESTS,
-      host,
-      view,
-      page,
+    return this.transaction(
+      () =>
+        this.reads.requests(
+          this.desired(),
+          this.status(),
+          MAX_PENDING_REQUESTS,
+          host,
+          view,
+          page,
+          knownQueueRevision,
+        ),
+      "read",
     );
   }
   clearRequests(

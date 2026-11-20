@@ -142,11 +142,13 @@ one. Requests and Monitor reads include the settings' `localNetworks`, so the
 dashboard evaluates hostname and domain rules only where they would admit an
 address as a DNS answer.
 
-`POST /api/requests/page` accepts `{ requests, view, host }`, with at most 100
-identity tuples. It returns matching requests in the submitted order and the
-same snapshot fields, with `queue: null`. Missing or recreated requests are
-omitted. The optional linked host is still included. Page reads do not change
-requests or policy.
+`POST /api/requests/page` accepts `{ requests, view, host, queueRevision? }`,
+with at most 100 identity tuples. It returns matching requests in the submitted
+order and includes the linked host when supplied. Each Requests snapshot
+includes `queueRevision`, a per-view decimal string that changes when entries
+are added, removed, moved between views, or given a new identity. A page read
+returns the current `queue` when the supplied revision differs from the snapshot
+revision. Otherwise `queue` is null.
 
 `POST /api/requests/clear` accepts `{ requests }`, with 1–20,000 identity
 tuples, and requires Admin authentication. It atomically removes only matching

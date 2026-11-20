@@ -20,8 +20,9 @@ up to the two-second busy timeout in the other. Every read-then-write runs in
 one `BEGIN IMMEDIATE` transaction: mutations, confirmations, delivery failures,
 request pruning, and retention pruning before ingest. A confirmation or failure
 for an older revision is recorded without resolving or failing the requests of a
-newer desired revision. Only `setup-admin --initialize` creates the schema, in
-one transaction; the running processes open initialized storage.
+newer desired revision. `setup-admin --initialize` creates the initial schema in
+one transaction. When a running process opens a compatible database that lacks
+queue revisions, it adds the revision table and triggers in one transaction.
 
 Retention trims in slices of at most 100 milliseconds, each one transaction that
 deletes up to 512 rows per statement, so neither process holds the writer long
@@ -1095,12 +1096,15 @@ expanded group select only that page. The heading checkbox selects every request
 in the group across pages, and the global toolbar selects the entire review
 queue.
 
-An explicit refresh captures an ordered index of the bounded queue; paging and
-polling read those identities, so new arrivals and repeated attempts cannot
-reorder the review. Refresh includes new arrivals without selecting them. The
-Requests UI loads only the index and linked host on initialization or a full
-refresh. A cancelled or failed full-index read stays pending until a complete
-index is installed; navigation and subsequent polls retain that intent.
+Requests loads an ordered index of the bounded queue on initialization and
+explicit refresh. The first page read in a refresh sends the installed view's
+queue revision. Inserts, deletes, moves between views, and identity changes
+advance the affected views' revisions in the same database transaction. When the
+revision changes, the page read includes the new index. The browser keeps
+surviving entries in their current order and appends unselected arrivals.
+Explicit refresh sorts the index by recency. A cancelled or failed explicit
+refresh stays pending until the index is installed.
+
 Selection survives page changes. Polling reads the expanded pages, with at most
 eight concurrent page requests, and keeps an inspected request current even when
 its group is collapsed. A linked host opens its own group and page. Bulk
@@ -1108,8 +1112,8 @@ selection is available in Needs review.
 
 Page reads join captured references to each request kind's primary key before
 combining kinds, preserving input order and first-observation checks without
-scanning the entire retained queue for each expanded group. An empty page read
-refreshes only the policy, status, and linked host.
+scanning the entire retained queue for each expanded group. When all groups are
+collapsed, an empty page read still checks the queue revision.
 
 Clear selected confirms the selected count and removes only those requests that
 still need review, in one audited transaction. The request kind, ID, and first
