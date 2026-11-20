@@ -304,7 +304,7 @@ const requestFields = {
   attempts: counterSchema,
   firstAt: instantSchema,
   lastAt: instantSchema,
-  state: z.enum(["needs-review", "applying", "failed", "resolved"]),
+  state: z.literal("needs-review"),
   // The most recent distinct clients the Request was denied for; the first decides its state.
   clients: recentAddressesSchema,
 };
@@ -403,7 +403,7 @@ export const requestIndexEntrySchema = z
   .object({
     request: requestReferenceSchema,
     instanceId: z.string().uuid().nullable(),
-    state: z.enum(["needs-review", "applying", "failed", "dismissed"]),
+    state: z.enum(["needs-review", "dismissed"]),
   })
   .strict();
 

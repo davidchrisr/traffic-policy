@@ -137,7 +137,7 @@ describe("request selection", () => {
       indeterminate: true,
     });
     expect(
-      requestGroups([{ ...fresh, state: "failed" }, ...queue], "needs-review", {
+      requestGroups(queue, "needs-review", {
         [instance]: 1,
       })[0]!.pageEntries,
     ).toEqual(

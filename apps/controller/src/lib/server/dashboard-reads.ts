@@ -226,9 +226,7 @@ export class DashboardReads {
       );
 
     const visible =
-      view === "dismissed"
-        ? "state='dismissed'"
-        : "state NOT IN ('dismissed','resolved')";
+      view === "dismissed" ? "state='dismissed'" : "state='needs-review'";
 
     const queue =
       page === null || page === "index"
@@ -265,12 +263,6 @@ export class DashboardReads {
     )
       rows.push(...hosts("client_ip=?").all(host));
 
-    const count = this.database
-      .prepare(
-        "SELECT (SELECT COUNT(*) FROM requests WHERE state != 'resolved') + (SELECT COUNT(*) FROM dns_requests WHERE state != 'resolved') + (SELECT COUNT(*) FROM host_requests WHERE dismissed_at IS NULL) AS count",
-      )
-      .get()!;
-
     const recent = (stored: SQLOutputValue) =>
       readRecent(stored).map(({ value, at }) => ({ address: value, at }));
 
@@ -285,7 +277,7 @@ export class DashboardReads {
       view,
       queue,
       retention: {
-        pending: Number(count.count),
+        pending: status.needsReview,
         limit,
         discarded: String(overflow?.occurrences ?? "0"),
         lastDiscardedAt: overflow ? String(overflow.last_at) : null,

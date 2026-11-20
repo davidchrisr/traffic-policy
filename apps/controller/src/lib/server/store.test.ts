@@ -86,7 +86,7 @@ async function database() {
 }
 
 describe("controller contracts and persistence", () => {
-  it("pages and clears a captured queue beyond 500 while preserving changed states and later arrivals", async () => {
+  it("pages and clears a captured queue beyond 500 while preserving recreated requests and later arrivals", async () => {
     const store = await database();
     const sql = new DatabaseSync(store.path);
     const firstAt = "2026-10-01T00:00:00.000Z";
@@ -178,12 +178,6 @@ describe("controller contracts and persistence", () => {
       ).toEqual(references.map((row) => row[1]));
 
       sql
-        .prepare("UPDATE requests SET state='applying' WHERE id='scope-0000'")
-        .run();
-      sql
-        .prepare("UPDATE requests SET state='failed' WHERE id='scope-0001'")
-        .run();
-      sql
         .prepare(
           "UPDATE requests SET first_at='2026-10-02T00:00:00.000Z' WHERE id='scope-0002'",
         )
@@ -195,26 +189,26 @@ describe("controller contracts and persistence", () => {
         { address: "192.0.2.10", agent: "test" },
       );
 
-      expect(result).toEqual({ cleared: 1119, skipped: 3 });
+      expect(result).toEqual({ cleared: 1121, skipped: 1 });
       expect(store.desired().revision).toBe(revision);
       expect(
         sql
           .prepare("SELECT id FROM requests ORDER BY id")
           .all()
           .map((row) => row.id),
-      ).toEqual(["new-arrival", "scope-0000", "scope-0001", "scope-0002"]);
+      ).toEqual(["new-arrival", "scope-0002"]);
       expect(
         sql.prepare("SELECT COUNT(*) AS count FROM dns_requests").get()!.count,
       ).toBe(0);
       expect(store.requests(null, "dismissed").requests).toHaveLength(1);
-      expect(store.resources().requestsUsedBytes).toBe(String(5 * 512));
+      expect(store.resources().requestsUsedBytes).toBe(String(3 * 512));
       expect(store.history().audit[0]).toMatchObject({
         action: "requests-cleared",
         client: { address: "192.0.2.10" },
       });
       expect(JSON.parse(store.history().audit[0]!.details)).toMatchObject({
         ...result,
-        counts: { connection: 1117, dns: 1, host: 1 },
+        counts: { connection: 1119, dns: 1, host: 1 },
       });
       // Clearing removes observations, not permissions or suppression: the same scope can recur.
       insert.run(
@@ -266,7 +260,7 @@ describe("controller contracts and persistence", () => {
       store.close();
     }
   });
-  it("persists denied DNS scopes, deduplicates replay, and resolves them only after current policy confirmation", async () => {
+  it("persists denied DNS scopes, deduplicates replay, and closes them on policy save", async () => {
     const store = await database();
     const instanceId = randomUUID();
     let reopened: ControllerStore | null = null;
@@ -353,9 +347,9 @@ describe("controller contracts and persistence", () => {
         (value) => ({ ...value, rules: [...value.rules, allow] }),
       );
 
-      expect(active.requests().requests[0]?.state).toBe("applying");
+      expect(active.requests().requests).toEqual([]);
 
-      // A denial recorded under the previous policy that arrives after the save stays applying.
+      // A denial recorded under the previous policy stays out of the queue after the save.
       const late = (id = randomUUID()) => ({
         protocolVersion: 1 as const,
         epoch: randomUUID(),
@@ -364,12 +358,10 @@ describe("controller contracts and persistence", () => {
       });
 
       active.ingest(late());
-      expect(active.requests().requests[0]).toMatchObject({
-        state: "applying",
-        attempts: "3",
-      });
-      active.deliveryFailed("Controlled delivery failure", policy.revision);
-      expect(active.requests().requests[0]?.state).toBe("failed");
+      expect(active.requests().requests).toEqual([]);
+      active.deliveryFailed("Controlled delivery failure");
+      expect(active.status().lastError).toBe("Controlled delivery failure");
+      expect(active.requests().requests).toEqual([]);
       active.confirm(policy, {
         protocolVersion: 1,
         revision: policy.revision,
@@ -1172,13 +1164,13 @@ describe("controller contracts and persistence", () => {
           ),
         }),
       );
-      expect(state()).toBe("applying");
+      expect(state()).toBeUndefined();
     } finally {
       sql.close();
       store.close();
     }
   });
-  it("retains newest pending requests, removes resolved rows, accounts storage and reports discards across replay and restart", async () => {
+  it("retains newest pending requests, accounts for storage, and reports discards across replay and restart", async () => {
     const store = await database();
     let restored: ControllerStore | null = null;
 
@@ -1218,20 +1210,6 @@ describe("controller contracts and persistence", () => {
         );
       }
 
-      const at = new Date().toISOString();
-      insert.run(
-        "resolved",
-        instanceId,
-        "outgoing",
-        "10.22.242.20",
-        6,
-        443,
-        "1",
-        at,
-        at,
-        ruleId,
-        "resolved",
-      );
       sql.exec("COMMIT");
 
       const batch = {
@@ -1247,7 +1225,7 @@ describe("controller contracts and persistence", () => {
       expect(() => store.ingest(batch)).toThrow("forced retention failure");
       expect(
         sql.prepare("SELECT COUNT(*) AS count FROM requests").get()!.count,
-      ).toBe(MAX_CONNECTION_REQUESTS + 3);
+      ).toBe(MAX_CONNECTION_REQUESTS + 2);
       expect(store.requests().retention.discarded).toBe("0");
       sql.exec("DROP TRIGGER retention_failure");
       store.ingest(batch);
@@ -1256,9 +1234,7 @@ describe("controller contracts and persistence", () => {
       ).toBe(MAX_CONNECTION_REQUESTS);
       expect(
         sql
-          .prepare(
-            "SELECT id FROM requests WHERE id IN ('scope-0','scope-1','resolved')",
-          )
+          .prepare("SELECT id FROM requests WHERE id IN ('scope-0','scope-1')")
           .all(),
       ).toEqual([]);
       expect(store.requests().requests[0]!.id).toBe(
@@ -1274,10 +1250,14 @@ describe("controller contracts and persistence", () => {
       );
       store.ingest(batch);
       expect(store.requests().retention.discarded).toBe("2");
-      sql.exec(
-        "UPDATE requests SET state='resolved' WHERE id IN ('scope-2','scope-3')",
+      store.clearRequests(
+        store
+          .requests()
+          .queue!.filter(({ request }) =>
+            ["scope-2", "scope-3"].includes(request[1]),
+          )
+          .map(({ request }) => request),
       );
-      store.ingest({ ...batch, sequence: "2" });
       expect(store.requests().retention.pending).toBe(
         MAX_CONNECTION_REQUESTS - 2,
       );
@@ -2264,14 +2244,15 @@ describe("late denials", () => {
         ...value,
         rules: [...value.rules, high],
       }));
-      expect(store.requests().requests).toMatchObject([{ state: "applying" }]);
+      expect(store.requests().requests).toEqual([]);
     } finally {
       store.close();
     }
   });
 
-  it("do not reopen a connection request the confirmed policy decides", async () => {
+  it("closes connection requests on commit and reopens them on denial after undo", async () => {
     const store = await database();
+    const sql = new DatabaseSync(store.path);
     const instanceId = randomUUID();
 
     try {
@@ -2323,25 +2304,40 @@ describe("late denials", () => {
         ports: [{ start: 18083, end: 18083 }],
       };
 
-      const policy = store.mutation("2", "rule-created", allow.id, (value) => ({
-        ...value,
-        rules: [...value.rules, allow],
-      }));
+      const save = () =>
+        store.mutation("2", "rule-created", allow.id, (value) => ({
+          ...value,
+          rules: [...value.rules, allow],
+        }));
 
-      store.ingest(denial());
-      expect(store.requests().requests).toMatchObject([{ state: "applying" }]);
-      store.confirm(policy, {
-        protocolVersion: 1,
-        revision: policy.revision,
-        policyHash: hashDocument(policy),
-        bootId: randomUUID(),
-        appliedAt: new Date().toISOString(),
-        permissions: 0,
-      });
+      sql.exec(
+        "CREATE TRIGGER fail_request_delete AFTER DELETE ON requests BEGIN SELECT RAISE(ABORT,'forced request deletion failure'); END",
+      );
+      expect(save).toThrow("forced request deletion failure");
+      expect(store.desired().revision).toBe("2");
+      expect(store.requests().requests).toMatchObject([
+        { state: "needs-review" },
+      ]);
+      sql.exec("DROP TRIGGER fail_request_delete");
+
+      const policy = save();
+      expect(store.requests().requests).toEqual([]);
+      expect(store.status()).toMatchObject({ needsReview: 0, pending: true });
       store.ingest(denial());
       expect(store.requests().requests).toEqual([]);
-      expect(store.status().needsReview).toBe(0);
+
+      const buffered = denial();
+      store.mutation(policy.revision, "rule-deleted", allow.id, (value) => ({
+        ...value,
+        rules: value.rules.filter((rule) => rule.id !== allow.id),
+      }));
+      expect(store.requests().requests).toEqual([]);
+      store.ingest(buffered);
+      expect(store.requests().requests).toMatchObject([
+        { state: "needs-review", attempts: "1" },
+      ]);
     } finally {
+      sql.close();
       store.close();
     }
   });
@@ -2995,6 +2991,23 @@ describe("subnet instances and unregistered hosts", () => {
     },
   });
 
+  const connectionDenied = (
+    clientIp: string,
+    ruleId: string,
+  ): GatewayEvent => ({
+    ...retentionEvent(),
+    instanceId: subnet,
+    type: "blocked",
+    source: "nftables",
+    question: null,
+    direction: "outgoing",
+    peerIp: "203.0.113.10",
+    protocol: 6,
+    port: 443,
+    ruleId,
+    details: { clientIp, catchall: true, appliedRevision: "2" },
+  });
+
   const dropped = (
     clientIp: string,
     side: "client" | "upstream",
@@ -3022,6 +3035,367 @@ describe("subnet instances and unregistered hosts", () => {
 
     return store;
   }
+
+  it("closes only the Requests decided by a confirmed answer for their latest client", async () => {
+    const store = await subnetStore();
+
+    try {
+      const catchAll = store.desired().rules[0]!;
+      const attempt = connectionDenied("10.10.0.41", catchAll.id);
+
+      store.ingest(
+        batch([attempt, { ...attempt, id: randomUUID(), port: 80 }]),
+      );
+
+      const allow = {
+        ...catchAll,
+        id: randomUUID(),
+        subject: { kind: "address" as const, value: "10.10.0.41" },
+        direction: "outgoing" as const,
+        action: "allow" as const,
+        peer: { kind: "hostname" as const, value: "app.example.test" },
+        protocol: 6,
+        ports: [{ start: 443, end: 443 }],
+        dnsDestinations: ["203.0.113.10/32"],
+      };
+
+      const policy = store.mutation("2", "rule-created", allow.id, (value) => ({
+        ...value,
+        rules: [...value.rules, allow],
+      }));
+
+      const answer = (clientIp: string, addresses: string): GatewayEvent => ({
+        ...retentionEvent(),
+        instanceId: subnet,
+        question: "app.example.test",
+        details: {
+          outcome: "confirmed",
+          clientIp,
+          addresses,
+          appliedRevision: policy.revision,
+          policyHash: hashDocument(policy),
+        },
+      });
+
+      expect(store.status().needsReview).toBe(2);
+      store.ingest(
+        batch([
+          answer("10.10.0.37", "203.0.113.10"),
+          answer("10.10.0.41", "203.0.113.11"),
+        ]),
+      );
+      expect(store.status().needsReview).toBe(2);
+
+      store.ingest(
+        batch([
+          answer("10.10.0.41", "203.0.113.10"),
+          {
+            ...connectionDenied("10.10.0.37", catchAll.id),
+            observedAt: new Date(
+              Date.parse(attempt.observedAt) - 1,
+            ).toISOString(),
+          },
+        ]),
+      );
+      expect(store.requests().requests).toMatchObject([
+        { kind: "connection", port: 80 },
+      ]);
+    } finally {
+      store.close();
+    }
+  });
+
+  it.each([false, true])(
+    "closes Requests when a scheduled rule starts (restart: %s)",
+    async (restart) => {
+      let store = await subnetStore();
+
+      try {
+        const catchAll = store.desired().rules[0]!;
+        const activation = Math.floor(Date.now() / 1000) * 1000 + 60_000;
+
+        store.ingest(
+          batch([
+            denied("10.10.0.41"),
+            connectionDenied("10.10.0.41", catchAll.id),
+            {
+              ...connectionDenied("10.10.0.41", catchAll.id),
+              direction: "incoming",
+            },
+          ]),
+        );
+
+        const allow = {
+          ...catchAll,
+          id: randomUUID(),
+          subject: { kind: "instance" as const, instanceId: subnet },
+          direction: "outgoing" as const,
+          action: "allow" as const,
+          notBefore: new Date(activation).toISOString(),
+        };
+
+        store.mutation("2", "rule-created", allow.id, (value) => ({
+          ...value,
+          rules: [...value.rules, allow],
+        }));
+        store.reconcileScheduledRequests(activation - 1);
+        expect(store.status()).toMatchObject({
+          needsReview: 3,
+          appliedRevision: null,
+        });
+
+        if (restart) {
+          const path = store.path;
+          store.close();
+          store = new ControllerStore(path);
+        }
+
+        store.reconcileScheduledRequests(activation);
+        expect(store.status()).toMatchObject({
+          needsReview: 1,
+          appliedRevision: null,
+        });
+        expect(store.requests().requests).toMatchObject([
+          { kind: "connection", direction: "incoming" },
+        ]);
+      } finally {
+        store.close();
+      }
+    },
+  );
+
+  it.each(["dns", "connection"] as const)(
+    "updates the %s review queue for the latest observed client even when denials arrive out of order",
+    async (kind) => {
+      const store = await subnetStore();
+
+      try {
+        const catchAll = store.desired().rules[0]!;
+
+        const allow = {
+          ...catchAll,
+          id: randomUUID(),
+          subject: { kind: "address" as const, value: "10.10.0.37" },
+          direction: "outgoing" as const,
+          action: "allow" as const,
+        };
+
+        store.mutation("2", "rule-created", allow.id, (policy) => ({
+          ...policy,
+          rules: [...policy.rules, allow],
+        }));
+
+        const base = Date.now() - 60_000;
+
+        const event = (client: string, offset: number) => {
+          const observation =
+            kind === "dns"
+              ? denied(client)
+              : connectionDenied(client, catchAll.id);
+
+          return {
+            ...observation,
+            observedAt: new Date(base + offset).toISOString(),
+          };
+        };
+
+        const pending = event("10.10.0.41", 2000);
+        store.ingest(batch([pending]));
+        store.ingest(batch([event("10.10.0.37", 1000)]));
+        expect(store.requests().requests).toMatchObject([
+          {
+            kind,
+            state: "needs-review",
+            lastAt: pending.observedAt,
+            clients: [{ address: "10.10.0.41" }, { address: "10.10.0.37" }],
+          },
+        ]);
+
+        const stale = store.requests().queue![0]!.request;
+
+        store.ingest(
+          batch([event("10.10.0.37", 3000), event("10.10.0.41", 1500)]),
+        );
+        expect(store.requests().requests).toEqual([]);
+
+        store.mutation("3", "rule-deleted", allow.id, (policy) => ({
+          ...policy,
+          rules: policy.rules.filter((rule) => rule.id !== allow.id),
+        }));
+        store.ingest(batch([event("10.10.0.41", 2000)]));
+        const replacement = store.requests();
+
+        expect(replacement.requests).toMatchObject([
+          { kind, firstAt: pending.observedAt, attempts: "1" },
+        ]);
+        expect(replacement.queue![0]!.request[1]).not.toBe(stale[1]);
+        expect(store.requests(null, "main", [stale]).requests).toEqual([]);
+        expect(store.clearRequests([stale])).toEqual({
+          cleared: 0,
+          skipped: 1,
+        });
+        expect(store.requests().requests).toEqual(replacement.requests);
+      } finally {
+        store.close();
+      }
+    },
+  );
+
+  it("keeps a newer connection Request when an older denial introduces another client's DNS suggestion", async () => {
+    const store = await subnetStore();
+
+    try {
+      const catchAll = store.desired().rules[0]!;
+
+      const allow = {
+        ...catchAll,
+        id: randomUUID(),
+        subject: { kind: "address" as const, value: "10.10.0.41" },
+        direction: "outgoing" as const,
+        action: "allow" as const,
+        peer: { kind: "hostname" as const, value: "api.example.test" },
+        dnsDestinations: ["203.0.113.10/32"],
+      };
+
+      const policy = store.mutation("2", "rule-created", allow.id, (value) => ({
+        ...value,
+        rules: [...value.rules, allow],
+      }));
+
+      const start = Date.now() - 60_000;
+      const at = (offset: number) => new Date(start + offset).toISOString();
+
+      const answer = (question: string, offset: number): GatewayEvent => ({
+        ...retentionEvent(),
+        observedAt: at(offset),
+        instanceId: subnet,
+        question,
+        details: {
+          outcome: "confirmed",
+          clientIp: "10.10.0.37",
+          addresses: "203.0.113.10",
+          appliedRevision: policy.revision,
+          policyHash: hashDocument(policy),
+        },
+      });
+
+      store.ingest(
+        batch([
+          answer("api.example.test", 100),
+          ...Array.from({ length: 20 }, (_, index) =>
+            answer(`other${index}.example.test`, 1200 + index),
+          ),
+          {
+            ...connectionDenied("10.10.0.41", catchAll.id),
+            observedAt: at(2000),
+          },
+        ]),
+      );
+      const [pending] = store.requests().requests;
+
+      expect(pending).toMatchObject({ kind: "connection", lastAt: at(2000) });
+      expect(
+        store.requestNames(pending!.id).names.map(({ hostname }) => hostname),
+      ).not.toContain("api.example.test");
+
+      store.ingest(
+        batch([
+          {
+            ...connectionDenied("10.10.0.37", catchAll.id),
+            observedAt: at(1000),
+          },
+        ]),
+      );
+      expect(
+        store.requestSuggestions(pending!.id, "10.10.0.37").hostnames,
+      ).toContain("api.example.test");
+      expect(store.requests().requests).toMatchObject([
+        {
+          id: pending!.id,
+          attempts: "2",
+          lastAt: at(2000),
+          clients: [{ address: "10.10.0.41" }, { address: "10.10.0.37" }],
+        },
+      ]);
+    } finally {
+      store.close();
+    }
+  });
+
+  it.each(["catch-all", "IP rule"] as const)(
+    "closes connection requests on %s Allow even when a higher rule depends on DNS",
+    async (kind) => {
+      const store = await subnetStore();
+
+      try {
+        const catchAll = store.desired().rules[0]!;
+        store.ingest(batch([connectionDenied("10.10.0.41", catchAll.id)]));
+
+        const named = {
+          ...catchAll,
+          id: randomUUID(),
+          subject: { kind: "instance" as const, instanceId: subnet },
+          direction: "outgoing" as const,
+          priority: "high" as const,
+          peer: { kind: "hostname" as const, value: "api.example.com" },
+          dnsDestinations: ["203.0.113.10/32"],
+        };
+
+        const policy = store.mutation(
+          "2",
+          "rule-created",
+          named.id,
+          (value) => ({
+            ...value,
+            rules: [...value.rules, named],
+          }),
+        );
+
+        expect(store.requests().requests).toMatchObject([
+          { state: "needs-review" },
+        ]);
+
+        if (kind === "catch-all") {
+          store.mutation(
+            policy.revision,
+            "settings-updated",
+            "Settings",
+            (value) => ({
+              ...value,
+              rules: value.rules.map((rule) =>
+                rule.id === catchAll.id ? { ...rule, action: "allow" } : rule,
+              ),
+            }),
+          );
+        } else {
+          const ipAllow = {
+            ...catchAll,
+            id: randomUUID(),
+            subject: named.subject,
+            direction: named.direction,
+            peer: { kind: "ip" as const, value: "203.0.113.10" },
+            action: "allow" as const,
+          };
+
+          store.mutation(
+            policy.revision,
+            "rule-created",
+            ipAllow.id,
+            (value) => ({
+              ...value,
+              rules: [...value.rules, ipAllow],
+            }),
+          );
+        }
+
+        expect(store.requests().requests).toEqual([]);
+        store.ingest(batch([connectionDenied("10.10.0.41", catchAll.id)]));
+        expect(store.requests().requests).toEqual([]);
+      } finally {
+        store.close();
+      }
+    },
+  );
 
   it("keeps one Request per instance and name with its recent clients, decided for the latest client", async () => {
     const store = await subnetStore();
@@ -3053,38 +3427,24 @@ describe("subnet instances and unregistered hosts", () => {
           },
         ],
       }));
-      expect(store.requests().requests[0]?.state).toBe("applying");
+      expect(store.requests().requests).toEqual([]);
     } finally {
       store.close();
     }
   });
 
-  it("settles DNS requests when release-first is confirmed and ignores late denials", async () => {
+  it("settles DNS requests when release-first is saved and ignores late denials", async () => {
     const store = await subnetStore();
 
     try {
       store.ingest(batch([denied("10.10.0.37")]));
       expect(store.requests().requests[0]?.state).toBe("needs-review");
 
-      const policy = store.mutation(
-        "2",
-        "settings-updated",
-        "Settings",
-        (value) => ({
-          ...value,
-          settings: { ...value.settings, dnsReleaseMode: "before-approval" },
-        }),
-      );
+      store.mutation("2", "settings-updated", "Settings", (value) => ({
+        ...value,
+        settings: { ...value.settings, dnsReleaseMode: "before-approval" },
+      }));
 
-      expect(store.requests().requests[0]?.state).toBe("applying");
-      store.confirm(policy, {
-        protocolVersion: 1,
-        revision: policy.revision,
-        policyHash: hashDocument(policy),
-        bootId: randomUUID(),
-        appliedAt: new Date().toISOString(),
-        permissions: 0,
-      });
       expect(store.requests().requests).toEqual([]);
       store.ingest(batch([denied("10.10.0.37", "late.example")]));
       expect(store.requests().requests).toEqual([]);
@@ -3183,90 +3543,88 @@ describe("subnet instances and unregistered hosts", () => {
     }
   });
 
-  it("resolves a Request through its client's suggested name after another of its clients displaces it from the address's names", async () => {
-    const store = await subnetStore();
-    const sql = new DatabaseSync(store.path);
+  it.each([
+    { latestClient: "10.10.0.37", earlierClient: "10.10.0.41", decided: true },
+    { latestClient: "10.10.0.41", earlierClient: "10.10.0.37", decided: false },
+  ])(
+    "uses private hostname suggestions only for the latest client when saving a rule for $latestClient",
+    async ({ latestClient, earlierClient, decided }) => {
+      const store = await subnetStore();
 
-    try {
-      const start = Date.now() - 60_000;
+      try {
+        const start = Date.now() - 60_000;
+        const ruleId = store.desired().rules[0]!.id;
 
-      const answer = (clientIp: string, question: string, offset: number) => ({
-        ...retentionEvent(),
-        observedAt: new Date(start + offset).toISOString(),
-        instanceId: subnet,
-        question,
-        details: {
-          outcome: "confirmed",
-          clientIp,
-          addresses: "93.184.216.34",
-          appliedRevision: "2",
-          policyHash: hashDocument(store.desired()),
-        },
-      });
+        const answer = (
+          clientIp: string,
+          question: string,
+          offset: number,
+        ) => ({
+          ...retentionEvent(),
+          observedAt: new Date(start + offset).toISOString(),
+          instanceId: subnet,
+          question,
+          details: {
+            outcome: "confirmed",
+            clientIp,
+            addresses: "203.0.113.10",
+            appliedRevision: "2",
+            policyHash: hashDocument(store.desired()),
+          },
+        });
 
-      store.ingest(
-        batch([
-          answer("10.10.0.37", "api.example", 0),
-          ...Array.from({ length: 20 }, (_, index) =>
-            answer("10.10.0.41", `other${index}.example`, 1000 + index),
-          ),
-        ]),
-      );
-
-      const at = new Date().toISOString();
-      const id = randomUUID();
-
-      sql
-        .prepare(
-          "INSERT INTO requests(id,instance_id,direction,peer_ip,protocol,port,attempts,first_at,last_at,rule_id,state,clients) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-        )
-        .run(
-          id,
-          subnet,
-          "outgoing",
-          "93.184.216.34",
-          6,
-          443,
-          "1",
-          at,
-          at,
-          store.desired().rules[0]!.id,
-          "needs-review",
-          JSON.stringify([
-            { value: "10.10.0.37", at },
-            { value: "10.10.0.41", at },
+        store.ingest(
+          batch([
+            answer("10.10.0.37", "api.example", 0),
+            ...Array.from({ length: 20 }, (_, index) =>
+              answer("10.10.0.41", `other${index}.example`, 1000 + index),
+            ),
+            {
+              ...connectionDenied(earlierClient, ruleId),
+              observedAt: new Date(start + 2000).toISOString(),
+            },
+            {
+              ...connectionDenied(latestClient, ruleId),
+              observedAt: new Date(start + 3000).toISOString(),
+            },
           ]),
         );
-      expect(
-        store.requestNames(id).names.map(({ hostname }) => hostname),
-      ).not.toContain("api.example");
-      expect(store.requestSuggestions(id).hostnames).not.toContain(
-        "api.example",
-      );
-      expect(store.requestSuggestions(id, "10.10.0.37").hostnames).toEqual([
-        "api.example",
-      ]);
-      // The draft for the latest client's address uses its own suggestion.
-      store.mutation("2", "rule-created", "api", (policy) => ({
-        ...policy,
-        rules: [
-          ...policy.rules,
-          {
-            ...policy.rules[0]!,
-            id: randomUUID(),
-            subject: { kind: "address", value: "10.10.0.37" },
-            direction: "outgoing",
-            peer: { kind: "hostname", value: "api.example" },
-            action: "allow",
-          },
-        ],
-      }));
-      expect(store.requests().requests[0]?.state).toBe("applying");
-    } finally {
-      sql.close();
-      store.close();
-    }
-  });
+        const [pending] = store.requests().requests;
+        const id = pending!.id;
+
+        expect(pending).toMatchObject({
+          clients: [{ address: latestClient }, { address: earlierClient }],
+        });
+        expect(
+          store.requestNames(id).names.map(({ hostname }) => hostname),
+        ).not.toContain("api.example");
+        expect(store.requestSuggestions(id).hostnames).not.toContain(
+          "api.example",
+        );
+        expect(store.requestSuggestions(id, "10.10.0.37").hostnames).toEqual([
+          "api.example",
+        ]);
+        store.mutation("2", "rule-created", "api", (policy) => ({
+          ...policy,
+          rules: [
+            ...policy.rules,
+            {
+              ...policy.rules[0]!,
+              id: randomUUID(),
+              subject: { kind: "address", value: latestClient },
+              direction: "outgoing",
+              peer: { kind: "hostname", value: "api.example" },
+              action: "allow",
+              dnsDestinations: ["203.0.113.10/32"],
+            },
+          ],
+        }));
+        expect(store.requests().requests).toEqual(decided ? [] : [pending]);
+      } finally {
+        store.close();
+      }
+    },
+  );
 
   it("asks to register unregistered hosts seen on client networks, and resolves them on registration", async () => {
     const store = await subnetStore();

@@ -1,4 +1,8 @@
-import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
+import {
+  DatabaseSync,
+  type SQLOutputValue,
+  type StatementSync,
+} from "node:sqlite";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import ipaddr from "ipaddr.js";
@@ -41,6 +45,7 @@ import {
   eventSchema,
   gatewayReceiptSchema,
   ipSchema,
+  nameSchema,
 } from "@traffic-policy/contracts";
 import type {
   EventBatch,
@@ -123,20 +128,6 @@ export const MAX_DISMISSED_HOSTS = 10000;
 export const MAX_PENDING_REQUESTS =
   MAX_CONNECTION_REQUESTS + MAX_DNS_REQUESTS + MAX_HOST_REQUESTS;
 
-// Adds a value to a recent list stored as JSON [{ value, at }], newest first and distinct.
-export function recentValues(
-  stored: SQLOutputValue | undefined,
-  value: string,
-  at: string,
-): string {
-  return JSON.stringify(
-    [
-      { value, at },
-      ...readRecent(stored).filter((entry) => entry.value !== value),
-    ].slice(0, RECENT_CLIENTS),
-  );
-}
-
 // Merges values into a recent list by time, keeping each value's latest, so an event that arrives
 // late cannot displace newer ones.
 export function latestValues(
@@ -145,16 +136,20 @@ export function latestValues(
 ): string {
   const latest = new Map<string, string>();
 
-  for (const { value, at } of [...readRecent(stored), ...entries]) {
+  for (const { value, at } of [...readRecent(stored).reverse(), ...entries]) {
     const seen = latest.get(value);
 
-    if (seen === undefined || at > seen) latest.set(value, at);
+    if (seen === undefined || at >= seen) {
+      latest.delete(value);
+      latest.set(value, at);
+    }
   }
 
   return JSON.stringify(
     [...latest]
+      .reverse()
       .map(([value, at]) => ({ value, at }))
-      .sort((a, b) => (a.at < b.at ? 1 : -1))
+      .sort((a, b) => b.at.localeCompare(a.at))
       .slice(0, RECENT_CLIENTS),
   );
 }
@@ -212,6 +207,8 @@ export class ControllerStore {
   private database: DatabaseSync;
   private reads: DashboardReads;
   private verifying = 0;
+  private requestActivationCheck: { revision: string; at: number } | null =
+    null;
   private physicalBudget(): StorageBudget {
     return new StorageBudget(
       [dirname(this.path)],
@@ -312,6 +309,7 @@ export class ControllerStore {
       CREATE INDEX IF NOT EXISTS metric_age ON metrics(bucket,resolution);
       CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, instance_id TEXT NOT NULL, direction TEXT NOT NULL, peer_ip TEXT NOT NULL, protocol INTEGER NOT NULL, port INTEGER NOT NULL,
         attempts TEXT NOT NULL, first_at TEXT NOT NULL, last_at TEXT NOT NULL, rule_id TEXT NOT NULL, state TEXT NOT NULL, clients TEXT NOT NULL);
+      CREATE UNIQUE INDEX IF NOT EXISTS request_scope ON requests(instance_id,direction,peer_ip,protocol,port);
       CREATE TABLE IF NOT EXISTS conditions (code TEXT PRIMARY KEY, message TEXT NOT NULL, first_at TEXT NOT NULL, last_at TEXT NOT NULL, occurrences TEXT NOT NULL, recovered_at TEXT);
     `);
     // Event usage is kept per history group: traffic, dns, other, and
@@ -356,6 +354,7 @@ export class ControllerStore {
       CREATE TRIGGER IF NOT EXISTS dns_answer_event_delete AFTER DELETE ON events WHEN OLD.type='dns' BEGIN DELETE FROM dns_answers WHERE event_id=OLD.id; END;
       CREATE TABLE IF NOT EXISTS dns_requests (id TEXT PRIMARY KEY, instance_id TEXT NOT NULL, question TEXT NOT NULL, query_type TEXT NOT NULL,
         attempts TEXT NOT NULL, first_at TEXT NOT NULL, last_at TEXT NOT NULL, rule_id TEXT, state TEXT NOT NULL, clients TEXT NOT NULL);
+      CREATE UNIQUE INDEX IF NOT EXISTS dns_request_scope ON dns_requests(instance_id,question);
       INSERT OR IGNORE INTO storage_usage SELECT 'dns_requests',COUNT(*)*512 FROM dns_requests;
       CREATE INDEX IF NOT EXISTS dns_request_retention_time ON dns_requests(julianday(last_at),id);
       CREATE TRIGGER IF NOT EXISTS usage_dns_request_insert AFTER INSERT ON dns_requests BEGIN UPDATE storage_usage SET bytes=bytes+512 WHERE name='dns_requests'; END;
@@ -777,7 +776,6 @@ export class ControllerStore {
         "policy_drift",
         "Gateway receipt does not identify the submitted policy",
       );
-    // An older receipt is recorded but leaves the requests of a newer desired revision pending.
     this.transaction(() => {
       this.database
         .prepare(
@@ -785,36 +783,14 @@ export class ControllerStore {
         )
         .run(JSON.stringify(policy), JSON.stringify(receipt), instant());
       this.recoverCondition("gateway_delivery");
-
-      if (this.desired().revision === policy.revision) {
-        this.resolveRequests(policy);
-        this.database
-          .prepare("UPDATE requests SET state=? WHERE state=?")
-          .run("resolved", "applying");
-        this.database
-          .prepare("UPDATE dns_requests SET state=? WHERE state=?")
-          .run("resolved", "applying");
-        this.pruneRequests();
-      }
     });
   }
-  // Fails applying requests only while the revision that failed is still desired; a newer revision
-  // has its own delivery ahead.
-  deliveryFailed(message: string, revision: string) {
+  deliveryFailed(message: string) {
     this.transaction(() => {
       this.database
         .prepare("UPDATE policy SET last_error=? WHERE id=1")
         .run(message.slice(0, 1024));
       this.condition("gateway_delivery", message.slice(0, 1024));
-
-      if (this.desired().revision === revision) {
-        this.database
-          .prepare("UPDATE requests SET state=? WHERE state=?")
-          .run("failed", "applying");
-        this.database
-          .prepare("UPDATE dns_requests SET state=? WHERE state=?")
-          .run("failed", "applying");
-      }
     });
   }
   seen() {
@@ -889,12 +865,44 @@ export class ControllerStore {
       rejectionCheckpointPending?: boolean;
     };
   }) {
-    if (value.endpoint)
-      this.database
-        .prepare(
-          "INSERT INTO gateway_endpoint VALUES(1,?) ON CONFLICT(id) DO UPDATE SET details=excluded.details",
-        )
-        .run(JSON.stringify(gatewayEndpointSchema.parse(value.endpoint)));
+    if (value.endpoint) {
+      const endpoint = gatewayEndpointSchema.parse(value.endpoint);
+
+      this.transaction(() => {
+        const previous = new Set(this.gatewayEndpoint()?.addresses);
+
+        const added = endpoint.addresses.filter(
+          (address) => !previous.has(address),
+        );
+
+        this.database
+          .prepare(
+            "INSERT INTO gateway_endpoint VALUES(1,?) ON CONFLICT(id) DO UPDATE SET details=excluded.details",
+          )
+          .run(JSON.stringify(endpoint));
+
+        if (!added.length) return;
+
+        const rows = this.database
+          .prepare(
+            "SELECT * FROM requests WHERE peer_ip IN (SELECT value FROM json_each(?))",
+          )
+          .all(JSON.stringify(added));
+
+        if (!rows.length) return;
+
+        const policy = this.desired();
+        const remove = this.database.prepare("DELETE FROM requests WHERE id=?");
+
+        for (const row of this.decidedConnections(
+          policy,
+          scopeTree(policy),
+          rows,
+          Date.now(),
+        ))
+          remove.run(row.id!);
+      });
+    }
 
     if (value.storage)
       this.database
@@ -1022,13 +1030,24 @@ export class ControllerStore {
         "INSERT OR IGNORE INTO denied_metrics VALUES(?,?,?,?,?,?,?)",
       );
 
-      // Denials can arrive after the policy that decides their scope. A denied scope the current
-      // policy decides is applying until the gateway confirms that policy, and a denial arriving
-      // after confirmation predates it. A Request belongs to the client's current instance and is
-      // decided for that client; a denial from an address no instance covers now is not a Request.
+      const deleteConnectionRequest = this.database.prepare(
+        "DELETE FROM requests WHERE id=?",
+      );
+
+      const deleteDnsRequest = this.database.prepare(
+        "DELETE FROM dns_requests WHERE id=?",
+      );
+
+      let findConnectionRequest: StatementSync | undefined,
+        findRequestsForAnswer: StatementSync | undefined,
+        upsertConnectionRequest: StatementSync | undefined,
+        findDnsRequest: StatementSync | undefined,
+        upsertDnsRequest: StatementSync | undefined;
+
+      // Denials can arrive after a policy save. The desired policy decides whether the latest
+      // client of a Request needs review. Denials from clients no instance covers stay in history.
       let current: {
         policy: Policy;
-        applied: boolean;
         tree: ScopeTree;
       } | null = null;
 
@@ -1038,7 +1057,6 @@ export class ControllerStore {
 
           current = {
             policy,
-            applied: this.status().appliedRevision === policy.revision,
             tree: scopeTree(policy),
           };
         }
@@ -1049,14 +1067,9 @@ export class ControllerStore {
       const clientContext = (clientIp: string) =>
         subjectContext(policyNow().tree, clientIp);
 
-      const deniedState = (
-        decided: boolean,
-        previous: SQLOutputValue | undefined,
-      ) => {
-        if (decided) return policyNow().applied ? null : "applying";
-
-        return previous === "applying" ? "applying" : "needs-review";
-      };
+      // Once a decision closes a scope, an older observation in this batch can still go into
+      // history, but it cannot recreate the Request under the same policy decision.
+      const decidedAt = new Map<string, string>();
 
       for (const event of batch.events) {
         // Counts are aggregated only. The batch sequence keeps them from being added twice. An
@@ -1198,17 +1211,59 @@ export class ControllerStore {
               ? client.data
               : null;
 
+          const hostname = suggestionClient
+            ? nameSchema.safeParse(event.question)
+            : null;
+
           for (const address of String(event.details.addresses ?? "").split(
             ", ",
-          ))
-            if (address)
-              addAnswer.run(
-                event.id,
-                event.instanceId,
-                canonicalIp(address),
-                new Date(event.observedAt).toISOString(),
-                suggestionClient,
-              );
+          )) {
+            if (!address) continue;
+            const peerIp = canonicalIp(address);
+
+            addAnswer.run(
+              event.id,
+              event.instanceId,
+              peerIp,
+              at,
+              suggestionClient,
+            );
+
+            if (!suggestionClient || !hostname?.success) continue;
+
+            findRequestsForAnswer ??= this.database.prepare(
+              "SELECT * FROM requests WHERE instance_id=? AND direction='outgoing' AND peer_ip=? AND json_extract(clients,'$[0].value')=?",
+            );
+
+            const rows = findRequestsForAnswer.all(
+              event.instanceId,
+              peerIp,
+              suggestionClient,
+            );
+
+            if (!rows.length) continue;
+
+            const { policy, tree } = policyNow();
+
+            for (const row of this.decidedConnections(
+              policy,
+              tree,
+              rows,
+              Date.now(),
+              hostname.data,
+            )) {
+              const key = JSON.stringify([
+                row.instance_id,
+                row.direction,
+                row.peer_ip,
+                row.protocol,
+                row.port,
+              ]);
+
+              decidedAt.set(key, String(row.last_at));
+              deleteConnectionRequest.run(row.id!);
+            }
+          }
         }
 
         if (
@@ -1294,19 +1349,21 @@ export class ControllerStore {
             typeof event.details.appliedRevision === "string";
 
           if (catchall) {
-            const key = hashDocument([
+            const scope = [
               context.instanceId,
               event.direction,
               event.peerIp,
               event.protocol,
-              event.port,
-            ]);
+              event.port ?? -1,
+            ] as const;
 
-            const old = this.database
-              .prepare(
-                "SELECT attempts,first_at,state,clients FROM requests WHERE id=?",
-              )
-              .get(key);
+            const key = JSON.stringify(scope);
+
+            if (at < (decidedAt.get(key) ?? "")) continue;
+
+            const old = (findConnectionRequest ??= this.database.prepare(
+              "SELECT id,attempts,last_at,clients FROM requests WHERE instance_id=? AND direction=? AND peer_ip=? AND protocol=? AND port=?",
+            )).get(...scope);
 
             const traffic = {
               direction: event.direction,
@@ -1315,35 +1372,35 @@ export class ControllerStore {
               port: event.port,
             };
 
-            const peerIp = event.peerIp;
-            const clients = recentValues(old?.clients, context.address, at);
-
-            const state = deniedState(
+            if (
+              (!old || at >= String(old.last_at)) &&
               this.trafficTargeted(policyNow().policy, context, traffic, () =>
-                this.requestHostnames(context.instanceId, peerIp, clients),
-              ),
-              old?.state,
-            );
-
-            if (state)
-              this.database
-                .prepare(
-                  "INSERT INTO requests(id,instance_id,direction,peer_ip,protocol,port,attempts,first_at,last_at,rule_id,state,clients) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET attempts=excluded.attempts,last_at=excluded.last_at,rule_id=excluded.rule_id,state=excluded.state,clients=excluded.clients",
-                )
-                .run(
-                  key,
-                  context.instanceId,
-                  event.direction,
-                  event.peerIp,
-                  event.protocol,
-                  event.port ?? -1,
-                  (BigInt(String(old?.attempts ?? "0")) + 1n).toString(),
-                  old?.first_at ?? at,
+                this.requestHostnames(context.instanceId, traffic.peerIp, {
+                  address: context.address,
                   at,
-                  event.ruleId,
-                  state,
-                  clients,
-                );
+                }),
+              )
+            ) {
+              decidedAt.set(key, at);
+
+              if (old) deleteConnectionRequest.run(old.id!);
+            } else {
+              upsertConnectionRequest ??= this.database.prepare(
+                `INSERT INTO requests(id,instance_id,direction,peer_ip,protocol,port,attempts,first_at,last_at,rule_id,state,clients) VALUES(?,?,?,?,?,?,?,?,?,?,'needs-review',?)
+                  ON CONFLICT(id) DO UPDATE SET attempts=excluded.attempts,clients=excluded.clients,last_at=MAX(requests.last_at,excluded.last_at),
+                  rule_id=CASE WHEN excluded.last_at>=requests.last_at THEN excluded.rule_id ELSE requests.rule_id END`,
+              );
+
+              upsertConnectionRequest.run(
+                old?.id ?? randomUUID(),
+                ...scope,
+                (BigInt(String(old?.attempts ?? "0")) + 1n).toString(),
+                at,
+                at,
+                event.ruleId,
+                latestValues(old?.clients, [{ value: context.address, at }]),
+              );
+            }
           }
         }
 
@@ -1359,36 +1416,41 @@ export class ControllerStore {
           typeof event.details.queryType === "string"
         ) {
           // One Request per name: rules cannot select a query type. It shows the latest type.
-          const key = hashDocument(["dns", context.instanceId, event.question]);
+          const scope = [context.instanceId, event.question] as const;
+          const key = JSON.stringify(scope);
 
-          const old = this.database
-            .prepare(
-              "SELECT attempts,first_at,state,clients FROM dns_requests WHERE id=?",
-            )
-            .get(key);
+          if (at < (decidedAt.get(key) ?? "")) continue;
 
-          const state = deniedState(
-            this.dnsTargeted(policyNow().policy, context, event.question),
-            old?.state,
-          );
+          const old = (findDnsRequest ??= this.database.prepare(
+            "SELECT id,attempts,last_at,clients FROM dns_requests WHERE instance_id=? AND question=?",
+          )).get(...scope);
 
-          if (state)
-            this.database
-              .prepare(
-                "INSERT INTO dns_requests(id,instance_id,question,query_type,attempts,first_at,last_at,rule_id,state,clients) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET query_type=excluded.query_type,attempts=excluded.attempts,last_at=excluded.last_at,rule_id=excluded.rule_id,state=excluded.state,clients=excluded.clients",
-              )
-              .run(
-                key,
-                context.instanceId,
-                event.question,
-                event.details.queryType,
-                (BigInt(String(old?.attempts ?? "0")) + 1n).toString(),
-                old?.first_at ?? at,
-                at,
-                event.ruleId,
-                state,
-                recentValues(old?.clients, context.address, at),
-              );
+          if (
+            (!old || at >= String(old.last_at)) &&
+            this.dnsTargeted(policyNow().policy, context, event.question)
+          ) {
+            decidedAt.set(key, at);
+
+            if (old) deleteDnsRequest.run(old.id!);
+          } else {
+            upsertDnsRequest ??= this.database.prepare(
+              `INSERT INTO dns_requests(id,instance_id,question,query_type,attempts,first_at,last_at,rule_id,state,clients) VALUES(?,?,?,?,?,?,?,?,'needs-review',?)
+                ON CONFLICT(id) DO UPDATE SET attempts=excluded.attempts,clients=excluded.clients,last_at=MAX(dns_requests.last_at,excluded.last_at),
+                rule_id=CASE WHEN excluded.last_at>=dns_requests.last_at THEN excluded.rule_id ELSE dns_requests.rule_id END,
+                query_type=CASE WHEN excluded.last_at>=dns_requests.last_at THEN excluded.query_type ELSE dns_requests.query_type END`,
+            );
+
+            upsertDnsRequest.run(
+              old?.id ?? randomUUID(),
+              ...scope,
+              event.details.queryType,
+              (BigInt(String(old?.attempts ?? "0")) + 1n).toString(),
+              at,
+              at,
+              event.ruleId,
+              latestValues(old?.clients, [{ value: context.address, at }]),
+            );
+          }
         }
 
         // A condition counts its occurrences, 1 unless given. A momentary one carries both
@@ -1513,48 +1575,39 @@ export class ControllerStore {
     policy: Policy,
     context: SubjectContext,
     question: string,
+    now = Date.now(),
   ) {
     if (policy.settings.dnsReleaseMode === "before-approval") return true;
 
-    const decision = decideDns(policy.rules, context, question);
+    const decision = decideDns(policy.rules, context, question, now);
 
     return decision.allowed || !decision.catchAll;
   }
-  // A connection request is decided once a rule other than the catch-all decides it. A hostname or
-  // domain rule that may admit the address decides it when one of the names seen for the address
-  // matches; `seen` reads them only then.
-  // Names that can decide a Request: those seen for its address, and those its clients' lookups
-  // resolved to it, which the Requests page suggests even once newer answers displace them. Each
-  // client is read alone, as a draft for its address is, so another client's names cannot crowd
-  // out its own.
+  // Check names observed for the destination and suggestions specific to the client whose
+  // policy is being evaluated.
   private requestHostnames(
     instanceId: string,
     peerIp: string,
-    clients: SQLOutputValue | undefined,
+    client: { address: string; at: string },
   ) {
-    const recent = readRecent(clients).map(({ value, at }) => ({
-      address: value,
-      at,
-    }));
-
     return [
       ...new Set([
         ...this.reads
           .requestNames(instanceId, peerIp)
           .names.map(({ hostname }) => hostname),
-        ...recent.flatMap(
-          (client) =>
-            this.reads.requestSuggestions(instanceId, peerIp, [client])
-              .hostnames,
-        ),
+        ...this.reads.requestSuggestions(instanceId, peerIp, [client])
+          .hostnames,
       ]),
     ];
   }
+  // The Settings catch-all leaves a Request open only when it blocks. Other rules may need a
+  // hostname to decide the connection, so `seen` reads names when the IP alone is inconclusive.
   private trafficTargeted(
     policy: Policy,
     context: SubjectContext,
     traffic: ObservedTraffic,
     seen: () => string[],
+    now = Date.now(),
   ) {
     const gateway =
       this.gatewayEndpoint()?.addresses.includes(traffic.peerIp) ?? false;
@@ -1565,12 +1618,12 @@ export class ControllerStore {
         context,
         { ...traffic, gateway },
         policy.settings.localNetworks,
-        Date.now(),
+        now,
         name,
       );
 
-    const targets = ({ winner, dns }: TrafficDecision) =>
-      winner !== null && !dns.length && !isCatchAll(winner);
+    const targets = ({ winner }: TrafficDecision) =>
+      winner !== null && (!isCatchAll(winner) || winner.action === "allow");
 
     const decision = decide();
 
@@ -1580,41 +1633,41 @@ export class ControllerStore {
         seen().some((hostname) => targets(decide(hostname))))
     );
   }
-  private resolveRequests(policy: Policy) {
-    const tree = scopeTree(policy);
+  // A Request is decided for its latest client. An uncovered client waits for its next denial.
+  private latestRequestClient(
+    tree: ScopeTree,
+    clients: SQLOutputValue | undefined,
+  ) {
+    const [client] = readRecent(clients);
 
-    // A Request is decided for its latest client; one no instance covers now waits for its next
-    // denial.
-    const latest = (clients: SQLOutputValue | undefined) => {
-      const [client] = readRecent(clients);
+    if (!client) return null;
 
-      return client ? subjectContext(tree, client.value) : null;
-    };
+    const context = subjectContext(tree, client.value);
 
-    for (const row of this.database
-      .prepare("SELECT * FROM dns_requests WHERE state != 'resolved'")
-      .all()) {
-      const context = latest(row.clients);
-
-      if (!context) continue;
-
-      const targeted = this.dnsTargeted(policy, context, String(row.question));
-
-      if (targeted || row.state === "applying")
-        this.database
-          .prepare("UPDATE dns_requests SET state=? WHERE id=?")
-          .run(targeted ? "applying" : "needs-review", row.id!);
-    }
-
-    // Requests for other services of the same address and clients share their names.
+    return (
+      context && { context, client: { address: client.value, at: client.at } }
+    );
+  }
+  private *decidedConnections(
+    policy: Policy,
+    tree: ScopeTree,
+    rows: Record<string, SQLOutputValue>[],
+    now: number,
+    hostname?: string,
+  ) {
+    // Requests for other services share names when their destination and latest client match.
     const names = new Map<string, string[]>();
 
-    for (const row of this.database
-      .prepare("SELECT * FROM requests WHERE state != ?")
-      .all("resolved")) {
-      const context = latest(row.clients);
+    for (const row of rows) {
+      const current = this.latestRequestClient(tree, row.clients);
 
-      if (!context) continue;
+      if (!current) continue;
+
+      const { client, context } = current;
+
+      // An arriving answer can decide only a Request still owned by its recorded instance.
+      if (hostname !== undefined && context.instanceId !== row.instance_id)
+        continue;
 
       const traffic = {
         direction:
@@ -1627,7 +1680,9 @@ export class ControllerStore {
       };
 
       const seen = () => {
-        const key = `${String(row.instance_id)} ${traffic.peerIp} ${String(row.clients)}`;
+        if (hostname !== undefined) return [hostname];
+
+        const key = `${String(row.instance_id)} ${traffic.peerIp} ${client.address} ${client.at}`;
 
         if (!names.has(key))
           names.set(
@@ -1635,44 +1690,96 @@ export class ControllerStore {
             this.requestHostnames(
               String(row.instance_id),
               traffic.peerIp,
-              row.clients,
+              client,
             ),
           );
 
         return names.get(key)!;
       };
 
-      if (this.trafficTargeted(policy, context, traffic, seen))
-        this.database
-          .prepare("UPDATE requests SET state=? WHERE id=?")
-          .run("applying", row.id!);
-      else if (row.state === "applying")
-        this.database
-          .prepare("UPDATE requests SET state=? WHERE id=?")
-          .run("needs-review", row.id!);
+      if (this.trafficTargeted(policy, context, traffic, seen, now)) yield row;
+    }
+  }
+  private resolveRequests(policy: Policy, now = Date.now()) {
+    const tree = scopeTree(policy);
+
+    const deleteDnsRequest = this.database.prepare(
+      "DELETE FROM dns_requests WHERE id=?",
+    );
+
+    for (const row of this.database
+      .prepare("SELECT * FROM dns_requests")
+      .all()) {
+      const current = this.latestRequestClient(tree, row.clients);
+
+      if (
+        current &&
+        this.dnsTargeted(policy, current.context, String(row.question), now)
+      )
+        deleteDnsRequest.run(row.id!);
     }
 
+    const deleteConnectionRequest = this.database.prepare(
+      "DELETE FROM requests WHERE id=?",
+    );
+
+    const connections = this.database.prepare("SELECT * FROM requests").all();
+
+    for (const row of this.decidedConnections(policy, tree, connections, now))
+      deleteConnectionRequest.run(row.id!);
+
     // Registering a host resolves its request.
+    const deleteHostRequest = this.database.prepare(
+      "DELETE FROM host_requests WHERE client_ip=?",
+    );
+
     for (const row of this.database
       .prepare("SELECT client_ip FROM host_requests")
       .all())
       if (tree.find(String(row.client_ip)))
-        this.database
-          .prepare("DELETE FROM host_requests WHERE client_ip=?")
-          .run(row.client_ip!);
+        deleteHostRequest.run(row.client_ip!);
+  }
+
+  // The machine process checks rule starts on its maintenance tick, independently of delivery.
+  reconcileScheduledRequests(now = Date.now()) {
+    const checked = this.requestActivationCheck;
+
+    const due = (policy: Policy) => {
+      // A save can commit between ticks. Its timestamp bounds any activations that save could
+      // have missed, even if the maintenance tick had already read the previous revision.
+      const after = !checked
+        ? -Infinity
+        : checked.revision === policy.revision
+          ? checked.at
+          : Math.min(checked.at, Date.parse(policy.generatedAt));
+
+      return policy.rules.some(
+        (rule) =>
+          rule.notBefore !== null &&
+          Date.parse(rule.notBefore) > after &&
+          ruleState(rule, now) === "active",
+      );
+    };
+
+    let policy = this.desired();
+
+    if (due(policy)) {
+      policy = this.transaction(() => {
+        const current = this.desired();
+
+        if (due(current)) this.resolveRequests(current, now);
+
+        return current;
+      });
+    }
+
+    this.requestActivationCheck = { revision: policy.revision, at: now };
   }
 
   // Keeps the newest pending requests within separate pools, so lookups for many names cannot
   // displace connection requests, and one instance cannot fill the DNS pool.
   private pruneRequests() {
     this.transaction(() => {
-      this.database
-        .prepare("DELETE FROM requests WHERE state='resolved'")
-        .run();
-      this.database
-        .prepare("DELETE FROM dns_requests WHERE state='resolved'")
-        .run();
-
       const count = (sql: string, ...values: string[]) =>
         Number(this.database.prepare(sql).get(...values)!.count);
 

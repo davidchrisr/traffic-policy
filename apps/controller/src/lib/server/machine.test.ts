@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import {
+  eventBatchSchema,
   policySchema,
   type Policy,
   type Settings,
@@ -202,46 +203,37 @@ it.each(["health", "policy"])(
   },
 );
 
-// The browser process saves a newer revision while the machine process waits on the gateway; the
-// older delivery's outcome must leave the newer revision's requests applying.
 it.each(["confirmed", "failed"])(
-  "leaves a newer revision's requests applying when the older delivery is %s",
+  "leaves the review queue intact when the current policy delivery is %s",
   async (outcome) => {
     const web = await controller();
     const machine = new ControllerStore(web.path);
-    const first = web.desired();
+    const instanceId = randomUUID();
+
+    const policy = web.mutation(
+      "1",
+      "instance-created",
+      instanceId,
+      (value) => ({
+        ...value,
+        instances: [
+          { id: instanceId, name: "Client", addresses: ["192.0.2.10"] },
+        ],
+        rules: [
+          ...value.rules,
+          {
+            ...value.rules[0]!,
+            id: randomUUID(),
+            subject: { kind: "instance", instanceId },
+            direction: "outgoing",
+            action: "allow",
+          },
+        ],
+      }),
+    );
 
     const request = vi.fn<typeof requestJson>(
       async (_url, _tls, _method, body) => {
-        web.mutation(
-          first.revision,
-          "settings-updated",
-          "Settings",
-          (value) => value,
-        );
-
-        const sql = new DatabaseSync(web.path);
-        const at = new Date().toISOString();
-
-        sql
-          .prepare(
-            "INSERT INTO requests VALUES(?,?,?,?,?,?,?,?,?,?,?,json_array(json_object('value','10.22.241.10','at','2026-01-01T00:00:00.000Z')))",
-          )
-          .run(
-            "newer",
-            randomUUID(),
-            "outgoing",
-            "203.0.113.10",
-            6,
-            443,
-            "1",
-            at,
-            at,
-            first.rules[0]!.id,
-            "applying",
-          );
-        sql.close();
-
         if (outcome === "failed") throw new Error("Gateway is down");
 
         return receipt(policySchema.parse(body));
@@ -249,6 +241,29 @@ it.each(["confirmed", "failed"])(
     );
 
     try {
+      // Seed a Request for a scope the policy already decides. A delivery that reevaluates
+      // Requests would remove it, so this checks that delivery only changes gateway status.
+      const sql = new DatabaseSync(web.path);
+      const at = new Date().toISOString();
+      sql
+        .prepare("INSERT INTO requests VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
+        .run(
+          "review",
+          instanceId,
+          "outgoing",
+          "203.0.113.10",
+          6,
+          443,
+          "1",
+          at,
+          at,
+          policy.rules[0]!.id,
+          "needs-review",
+          JSON.stringify([{ value: "192.0.2.10", at }]),
+        );
+      sql.close();
+      const before = web.requests().requests;
+
       const delivery = deliverPolicy(machine, config, request);
 
       if (outcome === "failed")
@@ -257,54 +272,121 @@ it.each(["confirmed", "failed"])(
 
       expect(machine.status()).toMatchObject(
         outcome === "failed"
-          ? { lastError: "Gateway is down" }
-          : { appliedRevision: first.revision, pending: true },
+          ? { lastError: "Gateway is down", pending: true }
+          : {
+              appliedRevision: policy.revision,
+              pending: false,
+              lastError: null,
+            },
       );
-      expect(machine.requests().requests.map((value) => value.state)).toEqual([
-        "applying",
-      ]);
+      expect(before).toHaveLength(1);
+      expect(web.requests().requests).toEqual(before);
     } finally {
       machine.close();
+      web.close();
     }
   },
 );
 
-it("fails the requests of the revision whose delivery failed", async () => {
-  const store = await controller();
-  const sql = new DatabaseSync(store.path);
-  const at = new Date().toISOString();
+it("closes only matching gateway Requests when a new local address is reported", async () => {
+  const web = await controller();
+  const machine = new ControllerStore(web.path);
 
-  sql
-    .prepare(
-      "INSERT INTO requests VALUES(?,?,?,?,?,?,?,?,?,?,?,json_array(json_object('value','10.22.241.10','at','2026-01-01T00:00:00.000Z')))",
-    )
-    .run(
-      "current",
-      randomUUID(),
-      "outgoing",
-      "203.0.113.10",
-      6,
-      443,
+  try {
+    const instanceId = randomUUID();
+    const clientIp = "192.0.2.10";
+
+    const registered = web.mutation(
       "1",
-      at,
-      at,
-      store.desired().rules[0]!.id,
-      "applying",
-    );
-  sql.close();
-
-  await expect(
-    deliverPolicy(
-      store,
-      config,
-      vi.fn<typeof requestJson>(async () => {
-        throw new Error("Gateway is down");
+      "instance-created",
+      instanceId,
+      (policy) => ({
+        ...policy,
+        instances: [{ id: instanceId, name: "Client", addresses: [clientIp] }],
       }),
-    ),
-  ).rejects.toThrow("Gateway is down");
-  expect(store.requests().requests.map((value) => value.state)).toEqual([
-    "failed",
-  ]);
+    );
+
+    const observedAt = new Date().toISOString();
+
+    machine.ingest(
+      eventBatchSchema.parse({
+        protocolVersion: 1,
+        epoch: randomUUID(),
+        sequence: "1",
+        events: ["203.0.113.10", "203.0.113.11"].map((peerIp) => ({
+          id: randomUUID(),
+          observedAt,
+          type: "blocked",
+          source: "nftables",
+          instanceId,
+          direction: "outgoing",
+          peerIp,
+          protocol: 6,
+          port: 443,
+          sentBytes: "0",
+          receivedBytes: "0",
+          ruleId: registered.rules[0]!.id,
+          question: null,
+          details: {
+            clientIp,
+            catchall: true,
+            sampled: true,
+            appliedRevision: registered.revision,
+          },
+        })),
+      }),
+    );
+
+    const policy = web.mutation(
+      registered.revision,
+      "rule-created",
+      "Gateway",
+      (value) => ({
+        ...value,
+        rules: [
+          ...value.rules,
+          {
+            ...value.rules[0]!,
+            id: randomUUID(),
+            subject: { kind: "instance", instanceId },
+            direction: "outgoing",
+            peer: { kind: "gateway" },
+            action: "allow",
+          },
+        ],
+      }),
+    );
+
+    await deliverPolicy(machine, config, gateway());
+    expect(web.status().needsReview).toBe(2);
+
+    const report = (addresses: string[]) =>
+      gateway(() => ({
+        receipt: receipt(policy),
+        endpoint: {
+          addresses,
+          dnsPort: 5353,
+          machinePort: 9443,
+          controllerPort: 443,
+          controllerAddresses: ["192.0.2.20"],
+          upstreamDns: { address: "192.0.2.53", port: 53 },
+        },
+      }));
+
+    await deliverPolicy(machine, config, report(["203.0.113.12"]));
+    expect(web.status().needsReview).toBe(2);
+    await deliverPolicy(
+      machine,
+      config,
+      report(["203.0.113.12", "203.0.113.10"]),
+    );
+    expect(web.requests().requests).toMatchObject([
+      { kind: "connection", peerIp: "203.0.113.11" },
+    ]);
+  } finally {
+    machine.close();
+    web.close();
+  }
 });
 
 it("runs work again after a run that finished without awaiting, and once while a run is in flight", async () => {

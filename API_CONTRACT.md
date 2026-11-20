@@ -105,40 +105,42 @@ becomes permanent. Requests reads include the current `rules` so the editor can
 warn about rules another rule overrides. Each connection or DNS request has
 `kind`, `id`, `instanceId`, `attempts`, `firstAt`, `lastAt`, `ruleId`, `state`,
 and `clients`, its eight most recent distinct client `address` and `at` values,
-newest first; the newest decides its state. `kind: "connection"` adds
-`direction`, `peerIp`, `protocol`, and nullable `port`. `kind: "dns"` adds
-`question` and `queryType`, the latest denied query type for the name; its
-`ruleId` is the denying Block, or null when no Block was attributed. DNS rows
-have no destination or service fields. `kind: "host"` is a host no instance
-covers whose drops arrived on a client interface, with `id` and `clientIp` (its
-address), `attempts`, `firstAt`, `lastAt`, `destinations` (up to eight recent
-`address` and `at`), `names` (up to eight recent `name` and `at` from Suricata
-DNS queries), and `state` `needs-review` or `dismissed`; registering an address
-that covers it removes it. A Suricata query alone raises no host Request; it
-adds its name to one a drop raised. Dismissing a host Request removes it from
-the review count and audits the dismissal; later drops update only its
-`attempts` and `lastAt`, and its lookups change nothing. Dismissed hosts are
-kept apart from the host pool and never removed for space; at 10,000 dismissed
-hosts, dismissing returns 409 `dismissed_hosts_full`. Dismissing returns 404
-`request_not_found` when no host Request waits for review at the address.
-Restoring a dismissed host Request asks for its review again and audits it, or
-returns 404 `request_not_found` when the address has no dismissed host Request.
-States are `needs-review`, `applying`, `failed`, and `resolved`. `requests`
-lists one `view`: by default `main`, except dismissed hosts, or with
-`view=dismissed`, dismissed hosts only; another `view` returns 400. The response
-includes the first 100 requests and `queue`, the complete bounded identity index
-ordered by `lastAt`, ID, and kind descending. Each index entry has `request`,
-the compact tuple `[kind, id, firstAt]`, `instanceId`, null for hosts, and
-`state`. An optional `host` address adds the host Request at that address when
-the view does not list it, and an invalid one returns 400. `indexOnly=true`
-omits the first page while retaining the complete `queue` and any linked host;
-the default is `false`, and other `indexOnly` values return 400. `retention`
-reports `pending`, which excludes dismissed hosts, the combined `limit` of the
-connection, DNS, and host pools, `discarded` and `lastDiscardedAt` for scopes
-removed at a pool limit, and `dnsOmitted` and `lastDnsOmittedAt` for denied
-lookups the gateway counted without recording each one. Requests and Monitor
-reads include the settings' `localNetworks`, so the dashboard evaluates hostname
-and domain rules only where they would admit an address as a DNS answer.
+newest first. The controller evaluates the latest client against the desired
+policy. Connection and DNS requests have state `needs-review` and leave the
+queue when a saved policy decides them. A reopened scope gets a new `id`.
+`kind: "connection"` adds `direction`, `peerIp`, `protocol`, and nullable
+`port`. `kind: "dns"` adds `question` and `queryType`, the latest denied query
+type for the name; its `ruleId` is the denying Block, or null when no Block was
+attributed. DNS rows have no destination or service fields. `kind: "host"` is a
+host no instance covers whose drops arrived on a client interface, with `id` and
+`clientIp` (its address), `attempts`, `firstAt`, `lastAt`, `destinations` (up to
+eight recent `address` and `at`), `names` (up to eight recent `name` and `at`
+from Suricata DNS queries), and `state` `needs-review` or `dismissed`;
+registering an address that covers it removes it. A Suricata query alone raises
+no host Request; it adds its name to one a drop raised. Dismissing a host
+Request removes it from the review count and audits the dismissal; later drops
+update only its `attempts` and `lastAt`, and its lookups change nothing.
+Dismissed hosts are kept apart from the host pool and never removed for space;
+at 10,000 dismissed hosts, dismissing returns 409 `dismissed_hosts_full`.
+Dismissing returns 404 `request_not_found` when no host Request waits for review
+at the address. Restoring a dismissed host Request asks for its review again and
+audits it, or returns 404 `request_not_found` when the address has no dismissed
+host Request. `requests` lists one `view`: by default `main`, except dismissed
+hosts, or with `view=dismissed`, dismissed hosts only; another `view`
+returns 400. The response includes the first 100 requests and `queue`, the
+complete bounded identity index ordered by `lastAt`, ID, and kind descending.
+Each index entry has `request`, the compact tuple `[kind, id, firstAt]`,
+`instanceId`, null for hosts, and `state`. An optional `host` address adds the
+host Request at that address when the view does not list it, and an invalid one
+returns 400. `indexOnly=true` omits the first page while retaining the complete
+`queue` and any linked host; the default is `false`, and other `indexOnly`
+values return 400. `retention` reports `pending`, which excludes dismissed
+hosts, the combined `limit` of the connection, DNS, and host pools, `discarded`
+and `lastDiscardedAt` for scopes removed at a pool limit, and `dnsOmitted` and
+`lastDnsOmittedAt` for denied lookups the gateway counted without recording each
+one. Requests and Monitor reads include the settings' `localNetworks`, so the
+dashboard evaluates hostname and domain rules only where they would admit an
+address as a DNS answer.
 
 `POST /api/requests/page` accepts `{ requests, view, host }`, with at most 100
 identity tuples. It returns matching requests in the submitted order and the
@@ -148,12 +150,11 @@ requests or policy.
 
 `POST /api/requests/clear` accepts `{ requests }`, with 1–20,000 identity
 tuples, and requires Admin authentication. It atomically removes only matching
-`needs-review` connection, DNS, and undismissed host requests. Applying, Failed,
-Dismissed, missing, and changed identities are skipped. Duplicate tuples count
-once. The response is `{ cleared, skipped }`, and a `requests-cleared` audit
-entry records those counts, counts by kind, and the requesting client. Clearing
-preserves policy and historical observations; later attempts can create requests
-again.
+`needs-review` connection, DNS, and undismissed host requests. Dismissed,
+missing, and changed identities are skipped. Duplicate tuples count once. The
+response is `{ cleared, skipped }`, and a `requests-cleared` audit entry records
+those counts, counts by kind, and the requesting client. Clearing preserves
+policy and historical observations; later attempts can create requests again.
 
 A request's names list up to 20 hostnames, newest first, from DNS answers its
 instance received that contained the address (`dns`) and TLS or HTTP names on
@@ -275,8 +276,8 @@ characters separated by a comma and a space.
 
 Observation source, original timestamp, tuple scope, and source record identity
 remain explicit. Suricata and PTR observations never authorize traffic. Requests
-report rate-limited packet samples and distinguish review, applying, failed, and
-resolved states.
+report rate-limited packet samples that need review. Gateway status reports
+pending policy delivery and delivery failures.
 
 ## Enforcement service
 

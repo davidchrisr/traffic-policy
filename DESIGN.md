@@ -244,13 +244,12 @@ Rules and Requests use compact instance groups with a contextual inspector.
 Rules filters place High priority before Temporary and keep Disabled and Expired
 separate. Global rules appear under Any; address rules are grouped by range,
 named "192.0.2.70 in example-network". Rule rows have no inline enable toggle;
-the inspector contains labeled controls. Requests uses Needs review, Applying,
-and Failed filters with muted counts. A DNS row places the question on its first
-line, with the root question labeled DNS root, and its latest query type, such
-as `A` or `HTTPS`, below it; the inspector labels it Query type. A connection
-row places the IP above its direction and service. Keep both row types aligned
-with the same selection fill and Allow/Block pair. The pair is amber while a row
-needs review and has no decision color while it is applying or failed. Long
+the inspector contains labeled controls. Requests has Needs review and Dismissed
+filters, with a muted count for Needs review. A DNS row places the question on
+its first line, with the root question labeled DNS root, and its latest query
+type, such as `A` or `HTTPS`, below it; the inspector labels it Query type. A
+connection row places the IP above its direction and service. Keep both row
+types aligned with the same selection fill and amber Allow/Block pair. Long
 names wrap without moving the actions outside the row. The inspector lists
 Recent clients with their time and, for an address that is not exactly the
 instance's, an outline Allow for this address button. Needs review starts with

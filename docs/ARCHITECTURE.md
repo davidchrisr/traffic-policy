@@ -702,14 +702,15 @@ leave out are counted and reported every 10 seconds as one momentary
 `dns_denials_omitted` condition; such a name is recorded when a later lookup
 fits the limits. A name whose record fails to append is recorded on its next
 denial. DNS request attempts therefore count recorded windows, roughly the
-minutes a name was denied; connection counts represent sampled packets. A denial
-arriving after the policy that decides its scope was saved leaves the request
-Applying, and one arriving after that policy is confirmed is not recorded as a
-request. Telemetry delivery is asynchronous and cannot release a denied answer.
-The enforcement service checks DNS admission before it installs an answer's
-permissions and again when they are confirmed, so in `require-allow` mode a
-Block scheduled to start during the install withholds the answer.
-`before-approval` releases it, and packet rules decide its connections.
+minutes a name was denied; connection counts represent sampled packets. On
+ingest, the controller checks the desired policy for the Request's latest
+observed client. A denial for a decided scope stays in history, and the
+controller removes any existing Request for that scope. Older observations in
+the same batch cannot recreate it. Telemetry delivery is asynchronous and cannot
+release a denied answer. The enforcement service checks DNS admission before it
+installs an answer's permissions and again when they are confirmed, so in
+`require-allow` mode a Block scheduled to start during the install withholds the
+answer. `before-approval` releases it, and packet rules decide its connections.
 
 An unregistered drop that arrived on a client interface creates a host Request
 for the dropping address, with its eight most recent destinations; DNS queries
@@ -1102,8 +1103,8 @@ refresh. A cancelled or failed full-index read stays pending until a complete
 index is installed; navigation and subsequent polls retain that intent.
 Selection survives page changes. Polling reads the expanded pages, with at most
 eight concurrent page requests, and keeps an inspected request current even when
-its group is collapsed. A linked host opens its own group and page. Applying,
-Failed, and Dismissed views have no bulk selection.
+its group is collapsed. A linked host opens its own group and page. Bulk
+selection is available in Needs review.
 
 Page reads join captured references to each request kind's primary key before
 combining kinds, preserving input order and first-observation checks without
@@ -1154,12 +1155,18 @@ rule with the exact address added to its networks, unsaved for review. Listing a
 network replaces the public-address default. DNS inspectors show the actual
 requested name directly.
 
-Saving a targeted decision moves matching Requests to Applying. DNS requests use
-the shared DNS evaluator; connection requests consider their observed names and
-hostname suggestions when relevant. Only confirmation of the current desired
-revision resolves Applying requests. Failed delivery moves them to Failed; an
-older receipt or failure cannot resolve or fail newer work. Requests represent
-observed attempts; permission takes effect on a later lookup or connection.
+Saving a policy closes the Requests it decides in the same transaction. A
+Settings catch-all Allow counts as a decision. DNS requests use the shared DNS
+evaluator. Connection requests consider names observed for the destination and
+hostname suggestions for the latest client. A confirmed DNS answer rechecks
+outgoing Requests for that client and its answer addresses. A gateway address
+report rechecks connection Requests for newly reported addresses. The controller
+rechecks open connection and DNS Requests when a scheduled rule starts,
+including when the first maintenance check after restart finds one already
+active. Gateway status reports pending delivery and delivery failures. Undoing a
+rule leaves the Request closed until another denial arrives, which can include a
+denial already buffered on the gateway. The gateway enforces the saved policy
+after it applies the revision.
 
 History reads up to 500 audit entries and 500 observations, newest first. It
 resolves names and rule descriptions from current policy. For deleted rules, it

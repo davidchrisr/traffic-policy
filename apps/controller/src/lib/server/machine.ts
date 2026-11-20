@@ -24,8 +24,7 @@ let started = false;
 // The gateway lost its policy or could not restore it; send the desired one.
 const RESEND_CODES = new Set(["not_initialized", "enforcement_restore_failed"]);
 
-// Delivers the desired policy and records a failure against the revision it tried; a failure to
-// record that reaches the caller instead.
+// Delivers the desired policy and records delivery failures.
 export async function deliverPolicy(
   owner: ControllerStore,
   config: Pick<ControllerConfig, "gatewayUrl" | "tls">,
@@ -38,7 +37,6 @@ export async function deliverPolicy(
   } catch (error) {
     owner.deliveryFailed(
       error instanceof Error ? error.message : "Gateway is unavailable",
-      policy.revision,
     );
     throw error;
   }
@@ -161,6 +159,8 @@ export async function startMachine(): Promise<void> {
   // gets the database between them. A save that shrinks an allocation trims only its first slice.
   const trim = async () => {
     try {
+      owner.reconcileScheduledRequests();
+
       while (!owner.prune() && !closing) await sleep(PRUNE_SLICE_MS);
       trimFailure = null;
     } catch (error) {

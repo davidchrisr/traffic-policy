@@ -123,7 +123,7 @@ describe("typed dashboard reads", () => {
     });
   });
 
-  it("reads mixed request kinds in captured order and skips changed, resolved, missing, or hidden identities", () => {
+  it("reads mixed request kinds in captured order and skips changed, missing, or hidden identities", () => {
     const { database, reads } = fixture();
 
     const connection = database.prepare(
@@ -145,21 +145,7 @@ describe("typed dashboard reads", () => {
       at,
       at,
       ruleId,
-      "applying",
-      "[]",
-    );
-    connection.run(
-      "resolved",
-      instanceId,
-      "outgoing",
-      "192.0.2.2",
-      6,
-      443,
-      "1",
-      at,
-      at,
-      ruleId,
-      "resolved",
+      "needs-review",
       "[]",
     );
     database
@@ -173,7 +159,7 @@ describe("typed dashboard reads", () => {
         at,
         at,
         null,
-        "failed",
+        "needs-review",
         "[]",
       );
     host.run("192.0.2.20", "1", at, at, "[]", "[]", null);
@@ -184,7 +170,6 @@ describe("typed dashboard reads", () => {
       ["dns", "shared", at],
       ["connection", "shared", at],
       ["connection", "missing", at],
-      ["connection", "resolved", at],
       ["connection", "shared", "2026-10-09T00:00:00.000Z"],
       ["host", "192.0.2.21", at],
       ["connection", "shared", at],
@@ -194,9 +179,9 @@ describe("typed dashboard reads", () => {
     expect(result.requests.map((row) => [row.kind, row.id, row.state])).toEqual(
       [
         ["host", "192.0.2.20", "needs-review"],
-        ["dns", "shared", "failed"],
-        ["connection", "shared", "applying"],
-        ["connection", "shared", "applying"],
+        ["dns", "shared", "needs-review"],
+        ["connection", "shared", "needs-review"],
+        ["connection", "shared", "needs-review"],
       ],
     );
     expect(result.requests[2]).toMatchObject({
@@ -853,7 +838,7 @@ describe("typed dashboard reads", () => {
       otherInstance,
     );
 
-    // An open DNS Request marks its name for review; a resolved one does not.
+    // Only the blocked name with an open DNS Request is marked for review.
     const request = database.prepare(
       "INSERT INTO dns_requests(id,instance_id,question,query_type,attempts,first_at,last_at,rule_id,state,clients) VALUES(?,?,?,?,?,?,?,?,?,?)",
     );
@@ -870,19 +855,6 @@ describe("typed dashboard reads", () => {
       "needs-review",
       "[]",
     );
-    request.run(
-      "resolved",
-      instanceId,
-      ".",
-      "NS",
-      "1",
-      at,
-      at,
-      null,
-      "resolved",
-      "[]",
-    );
-
     const to = "2026-10-10T00:01:00.000Z";
     const all = await reads.monitor(at, to, {}, policy, status, Date.parse(to));
 

@@ -29,7 +29,7 @@
   import DirectionIcon from "#lib/components/DirectionIcon.svelte";
   import DottedName from "#lib/components/DottedName.svelte";
   import RuleDecision from "#lib/components/RuleDecision.svelte";
-  import { policyTree, ruleName, type DecisionState } from "#lib/rule-state.ts";
+  import { policyTree, ruleName } from "#lib/rule-state.ts";
   import {
     decideTraffic,
     dnsAddressRefusal,
@@ -97,8 +97,6 @@
         return data.queue;
       }),
     ),
-    // Main-list counts stay visible while Dismissed has its own index loaded.
-    mainQueue = $state.raw(untrack(() => queue)),
     checked = $state.raw<Set<string>>(new Set()),
     groupPages = $state.raw<Record<string, number>>({}),
     clearOpen = $state(false),
@@ -228,25 +226,7 @@
 
   const stateLabels: Record<(typeof data.requests)[number]["state"], string> = {
     "needs-review": "Needs review",
-    applying: "Applying",
-    failed: "Failed",
-    resolved: "Resolved",
     dismissed: "Dismissed",
-  };
-
-  // What the Allow/Block pair shows: a request waits for review, and the rule saved for it has no
-  // color of its own while the gateway applies it.
-  const decisions: Record<
-    RuleRequest["state"],
-    { state: DecisionState | null; description: string }
-  > = {
-    "needs-review": {
-      state: "waiting",
-      description: "Waiting for review",
-    },
-    applying: { state: null, description: "Rule being applied" },
-    failed: { state: null, description: "Rule failed to apply" },
-    resolved: { state: null, description: "Resolved" },
   };
 
   const focused = $derived(
@@ -255,19 +235,8 @@
 
   const tabs = [
     { value: "needs-review", label: "Needs review" },
-    { value: "applying", label: "Applying" },
-    { value: "failed", label: "Failed" },
     { value: "dismissed", label: "Dismissed" },
   ] as const;
-
-  // Needs review uses the live count; the other counts follow the captured main-list index.
-  const counts = $derived({
-    "needs-review": model.status.needsReview,
-    applying: mainQueue.filter((request) => request.state === "applying")
-      .length,
-    failed: mainQueue.filter((request) => request.state === "failed").length,
-    dismissed: 0,
-  });
 
   const sourceLabels: Record<RequestNames["names"][number]["source"], string> =
     {
@@ -367,8 +336,7 @@
 
       if (
         (entry.instanceId !== null && !instances.has(entry.instanceId)) ||
-        (requestedKeys.has(key) && !row) ||
-        row?.state === "resolved"
+        (requestedKeys.has(key) && !row)
       )
         return [];
 
@@ -377,8 +345,6 @@
 
     checked = new Set(selection.map((entry) => requestKey(entry.request)));
     model = next;
-
-    if (next.view === "main") mainQueue = queue;
 
     const clamped = requestGroups(queue, filter, groupPages).filter(
       (group) => (groupPages[group.key] ?? 0) !== group.page,
@@ -911,8 +877,9 @@
           size="sm"
           aria-pressed={filter === item.value}
           onclick={() => choose(item.value)}
-          >{item.label}{#if counts[item.value]}<span class="muted numeric"
-              >{counts[item.value].toLocaleString()}</span
+          >{item.label}{#if item.value === "needs-review" && model.status.needsReview}<span
+              class="muted numeric"
+              >{model.status.needsReview.toLocaleString()}</span
             >{/if}</Button
         >{/each}
     </div>
@@ -1149,9 +1116,9 @@
                     ></span
                   ></button
                 ><RuleDecision
-                  state={decisions[request.state].state}
+                  state="waiting"
                   scope={`${destination} ${service}`}
-                  description={decisions[request.state].description}
+                  description="Waiting for review"
                   onallow={() => decide(request, "allow")}
                   onblock={() => decide(request, "block")}
                 />
