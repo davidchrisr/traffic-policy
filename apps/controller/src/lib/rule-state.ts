@@ -351,25 +351,29 @@ export function decideLookup(
   question: string,
   review: boolean,
   now = Date.now(),
-): DecisionState | null {
+) {
   const tree = policyTree(instances, rules, ruleSets);
 
-  return combineStates(
-    pathsOf(tree, instanceId)
-      .flat()
-      .map((entry) => {
-        const { allowed, catchAll } = decideDns(
-          rules,
-          entryContext(tree, entry),
-          question,
-          now,
-        );
+  const paths = pathsOf(tree, instanceId)
+    .flat()
+    .map((entry) => decideDns(rules, entryContext(tree, entry), question, now));
 
-        if (!catchAll) return allowed ? "allow" : "block";
+  const allowed = paths[0]?.allowed;
 
-        return !allowed && review ? "waiting" : "default";
-      }),
+  if (allowed === undefined) return null;
+
+  if (paths.some((path) => path.allowed !== allowed))
+    return { state: "varies" as const, allowed: null };
+
+  const state = combineStates(
+    paths.map(({ allowed, catchAll }) => {
+      if (!catchAll) return allowed ? "allow" : "block";
+
+      return !allowed && review ? "waiting" : "default";
+    }),
   );
+
+  return { state, allowed };
 }
 
 // Why each refused rule does not decide the decision's traffic.
@@ -506,6 +510,23 @@ export const lookupDescription = (
     : names > 1
       ? "Lookups have different current decisions"
       : "Decided differently for some addresses of the instance";
+
+export function lookupDecisionDescription(
+  decision: ReturnType<typeof decideLookup> | undefined,
+) {
+  if (!decision) return "Decision unavailable";
+
+  const { state, allowed } = decision;
+
+  if (allowed === null) return lookupDescription("varies", 1);
+
+  if (state === "default")
+    return `${allowed ? "Allowed" : "Blocked"} by the catch-all`;
+
+  if (state === "varies") return allowed ? "Allowed" : "Blocked";
+
+  return lookupDescription(state, 1);
+}
 
 const builtInText = ({ name, condition }: BuiltIn) =>
   `Allowed ${condition ? `${condition} ` : ""}by the built-in ${name} rule`;

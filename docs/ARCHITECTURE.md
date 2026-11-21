@@ -56,9 +56,11 @@ such as search, expansion, and rule-editor drafts.
 Monitor refreshes use one batch at a time with a ten-second deadline. Scope,
 period and explicit refresh changes cancel the previous batch; navigation
 cancels in-flight work. Selection and roster requests share a cancellation
-signal, and a failure cancels remaining work. API snapshots use `$state.raw`.
-Selecting the same scope preserves an in-flight load; From now changes coalesce
-into one refresh. Explicit Settings resource refreshes supersede status polling.
+signal. When a hostname or domain measurement fails first, the roster can still
+supply lookup evidence and current policy within the shared deadline. Other
+failures cancel remaining work. API snapshots use `$state.raw`. Selecting the
+same scope preserves an in-flight load. From now changes coalesce into one
+refresh. Explicit Settings resource refreshes supersede status polling.
 
 One shared ECharts component owns initialization, resizing, updates, and
 disposal. It resolves CSS tokens to concrete canvas colors. Initialization,

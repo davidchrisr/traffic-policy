@@ -3,11 +3,118 @@ import {
   groupBlocked,
   groupDestinations,
   groupNames,
+  monitorGroups,
   trafficBar,
   trafficTotals,
 } from "./monitor-groups.ts";
 
 describe("Monitor destination grouping", () => {
+  it("uses the same destination identities for counts and search without reclassifying shared IPs", () => {
+    const instance = { id: "one", name: "Build runners", addresses: [] };
+    const idle = { id: "two", name: "Idle worker", addresses: [] };
+    const sharedIp = "192.0.2.1";
+    const unnamedIp = "192.0.2.2";
+
+    const service = {
+      instanceId: instance.id,
+      direction: "outgoing" as const,
+      protocol: 6,
+      port: 443,
+      receivedBytes: "10",
+      sentBytes: "5",
+    };
+
+    const peers = [
+      { ...service, key: "shared", peerIp: sharedIp },
+      { ...service, key: "unnamed", peerIp: unnamedIp, port: 80 },
+    ];
+
+    const names = ["api.example.com", "cdn.example.com"].map((hostname) => ({
+      instanceId: instance.id,
+      peerIp: sharedIp,
+      hostname,
+      domain: "example.com",
+    }));
+
+    const denials = ["api.example.com", "blocked.example.com"].map(
+      (question) => ({
+        instanceId: instance.id,
+        question,
+        domain: "example.com",
+        queryType: "AAAA",
+        lookups: 5,
+        review: true,
+        lastAt: "2026-10-01T00:00:00.000Z",
+      }),
+    );
+
+    const groups = (search: string) =>
+      monitorGroups([instance, idle], peers, names, denials, search);
+
+    expect(groups("").map(({ destinationCount }) => destinationCount)).toEqual([
+      4, 0,
+    ]);
+    expect(
+      groups("idle").map(({ id, destinationCount }) => [id, destinationCount]),
+    ).toEqual([[idle.id, 0]]);
+    expect(groups("missing")).toEqual([]);
+    expect(groups("tcp 80")[0]?.destinationCount).toBe(1);
+    expect(groups(sharedIp)[0]?.destinationCount).toBe(2);
+    expect(groups("blocked")[0]?.destinationCount).toBe(1);
+    expect(
+      groups("build runners outgoing tcp 443")[0]?.peers.map(
+        ({ peerIp }) => peerIp,
+      ),
+    ).toEqual([sharedIp]);
+    expect(
+      groups(
+        "api.example.com build runners outgoing tcp 443",
+      )[0]?.named.domains[0]?.hosts.map(({ name }) => name),
+    ).toEqual(["api.example.com"]);
+    expect(groups("blocked.example.com build runners")[0]?.denials).toEqual([
+      denials[1],
+    ]);
+
+    const [match] = groups("api.example.com");
+
+    expect(match?.destinationCount).toBe(1);
+    expect(match?.named.domains[0]?.hosts).toMatchObject([
+      {
+        name: "api.example.com",
+        peers: [],
+        sharedPeers: [{ peerIp: sharedIp, names: ["api.example.com"] }],
+        lookup: denials[0],
+      },
+    ]);
+    expect(match?.receivedBytes).toBe("10");
+  });
+
+  it("matches service labels and numeric protocols", () => {
+    const instance = { id: "one", name: "Build runners", addresses: [] };
+
+    const traffic = {
+      instanceId: instance.id,
+      direction: "incoming" as const,
+      port: null,
+      receivedBytes: "10",
+      sentBytes: "0",
+    };
+
+    const services = [
+      { ...traffic, key: "v4", peerIp: "192.0.2.2", protocol: 1 },
+      { ...traffic, key: "v6", peerIp: "2001:db8::2", protocol: 58 },
+    ];
+
+    const matches = (search: string) =>
+      monitorGroups([instance], services, [], [], search).flatMap((group) =>
+        group.peers.flatMap((peer) => peer.services.map((entry) => entry.key)),
+      );
+
+    expect(matches("icmp")).toEqual(["v4", "v6"]);
+    expect(matches("incoming icmpv6")).toEqual(["v6"]);
+    expect(matches("incoming 1")).toEqual(["v4"]);
+  });
+
   it("keeps instances separate and preserves service identity across directions", () => {
     const service = {
       instanceId: "a",

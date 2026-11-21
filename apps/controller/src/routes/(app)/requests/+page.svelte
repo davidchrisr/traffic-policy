@@ -1235,7 +1235,7 @@
         to apply your rules; its later denials become ordinary requests.
       </p>
       <div class="mt-4">
-        <span class="muted text-xs">Recent destinations</span>
+        <span class="muted text-xs">Recent IP addresses</span>
         {#if focused.destinations.length}<ul class="space-y-1">
             {#each focused.destinations as destination (destination.address)}<li
               >

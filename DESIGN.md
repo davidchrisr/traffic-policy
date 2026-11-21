@@ -163,17 +163,21 @@ layouts scroll the list with the rest of the Monitor pane. Selection updates
 totals, the chart, and inspector, and the selected row shows its selected state.
 When services with traffic may be cut from the roster, label sums as covering
 visible services; when only services with drops are cut, say so without that
-label. Selection totals and timeline cover the complete selection. A denied
-lookup's name joins its domain's hostnames like an observed name, with its
-denied lookup count and last time in muted text; a name with only denied lookups
-has no traffic to expand or inspect. A name observed on an IP that carries
-several names includes that IP's traffic and shows a Shared IP badge on the
-name, its domain, and the IP's row under it; that row only links to the IP's row
-under IP addresses, which holds its services and actions. Below the timeline, an
-Unregistered drops section appears when the period has any: a field-help line
-with the client-interface and upstream packet counts, then compact rows of the
-newest samples with time, source → destination in monospace, and service and
-side in muted text.
+label. Selection totals and timeline cover the complete selection. Count each
+name once as a destination, including names with denied lookups, and count IPs
+without a name. Search narrows that count to matching destinations. Label the
+count "destinations shown" when a listing limit applies. Search reveals matching
+paths temporarily and keeps the current selection. A denied lookup's name joins
+its domain's hostnames, with the recorded denial count and latest recorded time
+in muted text. The same inspector shows lookup evidence and the current DNS
+decision even for names without measured traffic. A name observed on an IP that
+carries several names includes that IP's traffic and shows a Shared IP badge on
+the name, its domain, and the IP's row under it; that row only links to the IP's
+row under IP addresses, which holds its services and actions. Below the
+timeline, an Unregistered drops section appears when the period has any: a
+field-help line with the client-interface and upstream packet counts, then
+compact rows of the newest samples with time, source → destination in monospace,
+and service and side in muted text.
 
 Refreshes preserve selection and editor drafts. New scope totals and new-period
 lists remain loading or unavailable until matching measurements arrive. A failed

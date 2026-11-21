@@ -8,6 +8,7 @@ import {
   inspectorBuiltIns,
   inspectorRules,
   lookupDescription,
+  lookupDecisionDescription,
   reviewKey,
   rowDescription,
   servicesDescription,
@@ -76,7 +77,9 @@ describe("Monitor rule state", () => {
       question: string,
       owners = instances,
       review = false,
-    ) => decideLookup(rules, owners, [], instanceId, question, review, now);
+    ) =>
+      decideLookup(rules, owners, [], instanceId, question, review, now)
+        ?.state ?? null;
 
     // Only the Settings catch-all decides: no rule of the user's.
     expect(lookup([catchAll], "proof.example")).toBe("default");
@@ -89,6 +92,32 @@ describe("Monitor rule state", () => {
       lookup([rule({ action: "allow" })], "proof.example", instances, true),
     ).toBe("default");
     expect(lookup([catchAll], "proof.example", [])).toBeNull();
+    expect(
+      lookupDecisionDescription(
+        decideLookup(
+          [catchAll],
+          instances,
+          [],
+          instanceId,
+          "proof.example",
+          false,
+          now,
+        ),
+      ),
+    ).toBe("Blocked by the catch-all");
+    expect(
+      lookupDecisionDescription(
+        decideLookup(
+          [rule({ action: "allow" })],
+          instances,
+          [],
+          instanceId,
+          "proof.example",
+          true,
+          now,
+        ),
+      ),
+    ).toBe("Allowed by the catch-all");
 
     // An open DNS Request waits only while the catch-all denies the name.
     expect(lookup([catchAll], "proof.example", instances, true)).toBe(

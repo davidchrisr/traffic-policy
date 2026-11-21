@@ -1,4 +1,5 @@
 import type { MonitorSnapshot } from "@traffic-policy/contracts/dashboard";
+import { serviceLabel } from "@traffic-policy/core";
 
 type TrafficService = {
   key: string;
@@ -7,6 +8,26 @@ type TrafficService = {
   receivedBytes: string;
   sentBytes: string;
 };
+
+type NamedAddress = Pick<
+  MonitorSnapshot["names"][number],
+  "instanceId" | "peerIp" | "hostname" | "domain"
+>;
+
+type DnsDenial = MonitorSnapshot["dnsDenials"][number];
+
+function byInstance<T extends { instanceId: string }>(items: T[]) {
+  const groups = new Map<string, T[]>();
+
+  for (const item of items) {
+    const group = groups.get(item.instanceId);
+
+    if (group) group.push(item);
+    else groups.set(item.instanceId, [item]);
+  }
+
+  return groups;
+}
 
 export function groupDestinations<T extends TrafficService>(services: T[]) {
   const groups = new Map<
@@ -83,24 +104,24 @@ export function trafficBar(item: Traffic, scale: bigint) {
 
 // Denied lookups join the hostname rows of their names, so a name with no traffic is listed too.
 export function groupNames<
-  T extends {
-    key: string;
-    instanceId: string;
-    peerIp: string;
-    receivedBytes: string;
-    sentBytes: string;
-  },
+  T extends TrafficService,
   L extends { question: string; domain: string | null } = never,
 >(
   peers: T[],
-  names: {
-    instanceId: string;
-    peerIp: string;
-    hostname: string;
-    domain: string | null;
-  }[],
+  names: NamedAddress[],
   lookups: L[] = [],
+  showName: (peer: T, name: NamedAddress) => boolean = () => true,
 ) {
+  const namesByAddress = new Map<string, NamedAddress[]>();
+
+  for (const name of names) {
+    const key = JSON.stringify([name.instanceId, name.peerIp]);
+    const aliases = namesByAddress.get(key);
+
+    if (aliases) aliases.push(name);
+    else namesByAddress.set(key, [name]);
+  }
+
   const domains = new Map<
       string,
       Map<
@@ -133,10 +154,10 @@ export function groupNames<
   };
 
   for (const peer of peers) {
-    const aliases = names.filter(
-      (name) =>
-        name.instanceId === peer.instanceId && name.peerIp === peer.peerIp,
-    );
+    const aliases =
+      namesByAddress.get(JSON.stringify([peer.instanceId, peer.peerIp])) ?? [];
+
+    const shown = aliases.filter((name) => showName(peer, name));
 
     // An IP belongs to a name only when exactly one name was observed for it. Otherwise it is listed
     // under IP addresses with every observed name as secondary text, and each of those names shows
@@ -144,12 +165,12 @@ export function groupNames<
     if (aliases.length !== 1) {
       const entry = {
         ...peer,
-        names: aliases.map((alias) => alias.hostname).sort(),
+        names: shown.map((alias) => alias.hostname).sort(),
       };
 
       ungrouped.push(entry);
 
-      for (const alias of aliases)
+      for (const alias of shown)
         host(alias.domain ?? alias.hostname, alias.hostname).sharedPeers.push(
           entry,
         );
@@ -157,8 +178,10 @@ export function groupNames<
       continue;
     }
 
-    const label = aliases[0]!;
-    host(label.domain ?? label.hostname, label.hostname).peers.push(peer);
+    const label = shown[0];
+
+    if (label)
+      host(label.domain ?? label.hostname, label.hostname).peers.push(peer);
   }
 
   for (const lookup of lookups)
@@ -199,6 +222,113 @@ export function groupNames<
       }),
     ungrouped,
   };
+}
+
+export function monitorGroups(
+  instances: MonitorSnapshot["instances"],
+  roster: MonitorSnapshot["services"],
+  names: NamedAddress[],
+  lookups: DnsDenial[],
+  search: string,
+) {
+  const servicesByInstance = byInstance(roster);
+  const namesByInstance = byInstance(names);
+  const lookupsByInstance = byInstance(lookups);
+
+  return instances.flatMap((instance) => {
+    const services = servicesByInstance.get(instance.id) ?? [];
+    const observed = namesByInstance.get(instance.id) ?? [];
+    const denials = lookupsByInstance.get(instance.id) ?? [];
+    const matchesInstance = instance.name.toLowerCase().includes(search);
+    const directAddresses = new Set<string>();
+    const aliases = new Map<string, Set<NamedAddress>>();
+
+    for (const name of observed) {
+      const entries = aliases.get(name.peerIp);
+
+      if (entries) entries.add(name);
+      else aliases.set(name.peerIp, new Set([name]));
+    }
+
+    const matchingNames = new Set<NamedAddress>();
+
+    const matching = matchesInstance
+      ? services
+      : services.filter((service) => {
+          const details = `${instance.name} ${service.direction}`.toLowerCase();
+
+          const label = serviceLabel(
+            service.protocol,
+            service.port,
+          ).toLowerCase();
+
+          const numeric = `${service.protocol} ${service.port ?? ""}`;
+
+          const matches = (destination: string) => {
+            const prefix = `${destination.toLowerCase()} ${details}`;
+
+            return (
+              `${prefix} ${label}`.includes(search) ||
+              `${prefix} ${numeric}`.includes(search)
+            );
+          };
+
+          if (matches(service.peerIp)) {
+            directAddresses.add(service.peerIp);
+
+            return true;
+          }
+
+          let matched = false;
+
+          for (const name of aliases.get(service.peerIp) ?? []) {
+            if (matches(`${service.peerIp} ${name.hostname}`)) {
+              matchingNames.add(name);
+              matched = true;
+            }
+          }
+
+          return matched;
+        });
+
+    const visibleDenials = matchesInstance
+      ? denials
+      : denials.filter((denial) =>
+          `${denial.question} ${instance.name}`.toLowerCase().includes(search),
+        );
+
+    if (!matchesInstance && !matching.length && !visibleDenials.length)
+      return [];
+
+    const peers = groupDestinations(matching);
+
+    const named = groupNames(
+      peers,
+      observed,
+      visibleDenials,
+      (peer, name) =>
+        matchesInstance ||
+        directAddresses.has(peer.peerIp) ||
+        matchingNames.has(name),
+    );
+
+    const destinationCount =
+      named.domains.reduce((total, domain) => total + domain.hosts.length, 0) +
+      named.ungrouped.filter((peer) => !peer.names.length).length;
+
+    // Bars share the instance's byte total, including shared addresses only once.
+    return [
+      {
+        ...instance,
+        matchesInstance,
+        peers,
+        denials: visibleDenials,
+        named,
+        destinationCount,
+        ...trafficTotals(peers),
+      },
+    ];
+  });
 }
 
 type EventSummary = NonNullable<MonitorSnapshot["eventSummary"]>;

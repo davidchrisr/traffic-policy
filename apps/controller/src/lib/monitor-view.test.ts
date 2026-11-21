@@ -89,6 +89,259 @@ function create(
 }
 
 describe("Monitor view ownership", () => {
+  it.each(["refused", "timeout"])(
+    "keeps fresh DNS evidence after a named measurement request is %s",
+    async (failure) => {
+      vi.useFakeTimers();
+      const base = snapshot();
+
+      const denial = {
+        instanceId,
+        question: "api.example.com",
+        domain: "example.com",
+        review: true,
+        queryType: "AAAA",
+        lookups: 2,
+        lastAt: new Date(1000).toISOString(),
+      };
+
+      const view = create(async (query, signal) => {
+        if (query.has("hostname")) {
+          if (failure === "refused") throw new Error("Name observation limit");
+
+          await new Promise((_resolve, reject) =>
+            signal.addEventListener("abort", () => reject(signal.reason)),
+          );
+        }
+
+        return {
+          ...base,
+          instances: [{ ...base.instances[0]!, name: "Renamed instance" }],
+          status: { ...base.status, desiredRevision: "2" },
+          unregistered: { ...base.unregistered, clientPackets: "2" },
+          namesTruncated: true,
+          dnsDenials: [denial],
+        };
+      });
+
+      view.select({
+        kind: "hostname",
+        instanceId,
+        name: denial.question,
+        key: "named",
+      });
+      view.setPeriod("120");
+      expect(view.snapshot.hasRoster).toBe(false);
+      const refresh = view.refresh();
+
+      if (failure === "timeout") await vi.advanceTimersByTimeAsync(10000);
+
+      await refresh;
+
+      expect(view.snapshot.hasRoster).toBe(true);
+      expect(view.snapshot.hasMeasurements).toBe(false);
+      expect(view.snapshot.error).toBe(
+        failure === "refused"
+          ? "Traffic could not be refreshed. Try again."
+          : "Traffic refresh timed out. Try again.",
+      );
+      expect(view.snapshot.rosterStale).toBe(false);
+      expect(view.snapshot.dnsDenials).toEqual([denial]);
+      expect(view.snapshot.hasScopedDenials).toBe(false);
+      expect(view.snapshot.rosterPolicy.status.desiredRevision).toBe("2");
+      expect(view.snapshot.unregistered.clientPackets).toBe("2");
+      expect(view.snapshot.rosterPolicy.instances[0]?.name).toBe(
+        "Renamed instance",
+      );
+    },
+  );
+
+  it("switches to DNS-only after a timed-out scoped read when the fresh roster has no matching observation", async () => {
+    vi.useFakeTimers();
+
+    const view = create(async (query, signal) => {
+      if (query.has("hostname"))
+        await new Promise((_resolve, reject) =>
+          signal.addEventListener("abort", () => reject(signal.reason), {
+            once: true,
+          }),
+        );
+
+      return snapshot();
+    });
+
+    view.select({
+      kind: "hostname",
+      instanceId,
+      name: "api.example.com",
+      key: "named",
+    });
+    view.setPeriod("120");
+    const refresh = view.refresh();
+
+    await vi.advanceTimersByTimeAsync(10000);
+    await refresh;
+
+    expect(view.snapshot.scope).toMatchObject({ kind: "dns", key: "named" });
+    expect(view.snapshot.hasRoster).toBe(true);
+    expect(view.snapshot.rosterStale).toBe(false);
+    expect(view.snapshot.hasMeasurements).toBe(false);
+  });
+
+  it("marks retained DNS evidence stale until the aggregate refresh recovers", async () => {
+    let fail = false;
+
+    const view = create(async () => {
+      if (fail) throw new Error("Aggregate read failed");
+
+      return snapshot();
+    });
+
+    await view.refresh();
+    view.selectName({ kind: "hostname", instanceId, name: ".", key: "root" });
+    fail = true;
+    await view.refresh(false);
+
+    expect(view.snapshot.hasRoster).toBe(true);
+    expect(view.snapshot.rosterStale).toBe(true);
+    expect(view.snapshot.hasMeasurements).toBe(false);
+
+    fail = false;
+    await view.refresh(false);
+
+    expect(view.snapshot.rosterStale).toBe(false);
+    expect(view.snapshot.error).toBe("");
+  });
+
+  it("refreshes DNS-only names and the root from the roster without requesting scoped measurements", async () => {
+    const base = snapshot();
+    const calls: URLSearchParams[] = [];
+
+    const denial = {
+      instanceId,
+      question: ".",
+      domain: null,
+      review: true,
+      queryType: "NS",
+      lookups: 1,
+      lastAt: new Date(1000).toISOString(),
+    };
+
+    const view = create(async (query) => {
+      calls.push(query);
+
+      return { ...base, dnsDenials: [denial] };
+    });
+
+    view.start();
+    await settle();
+    view.selectName({
+      kind: "hostname",
+      instanceId,
+      name: "missing.example.com",
+      key: "dns-name",
+    });
+    expect(view.snapshot.scope.kind).toBe("dns");
+    view.selectName({
+      kind: "hostname",
+      instanceId,
+      name: ".",
+      key: "dns-root",
+    });
+    await view.scanWholePeriod();
+
+    expect(view.snapshot.scope).toMatchObject({ kind: "dns", name: "." });
+    expect(view.snapshot.hasMeasurements).toBe(false);
+    expect(view.snapshot.hasRoster).toBe(true);
+    expect(view.snapshot.dnsDenials).toEqual([denial]);
+    view.select({ kind: "all" });
+    expect(view.snapshot.hasMeasurements).toBe(true);
+    await settle();
+    expect(calls).toHaveLength(1);
+    expect(
+      calls.every((query) =>
+        [...query.keys()].every((key) => key === "from" || key === "to"),
+      ),
+    ).toBe(true);
+  });
+
+  it("reclassifies a selected name as observations enter or leave the period", async () => {
+    const base = snapshot([]);
+    const calls: URLSearchParams[] = [];
+
+    const name = {
+      instanceId,
+      peerIp: service.peerIp,
+      hostname: "api.example.com",
+      domain: "example.com",
+      source: "tls",
+      observedAt: new Date(1000).toISOString(),
+      protocol: null,
+      port: null,
+      direction: null,
+    };
+
+    const denial = {
+      instanceId,
+      question: name.hostname,
+      domain: name.domain,
+      review: true,
+      queryType: "AAAA",
+      lookups: 2,
+      lastAt: name.observedAt,
+    };
+
+    let hasNames = false;
+
+    const view = create(async (query) => {
+      calls.push(query);
+
+      return query.has("hostname")
+        ? { ...base, services: hasNames ? [service] : [], dnsDenials: [denial] }
+        : {
+            ...base,
+            names: hasNames ? [name] : [],
+            dnsDenialsLimited: true,
+            servicesTruncated: true,
+          };
+    });
+
+    view.start();
+    await settle();
+    view.selectName({
+      kind: "hostname",
+      instanceId,
+      name: name.hostname,
+      key: "named",
+    });
+    expect(view.snapshot.scope.kind).toBe("dns");
+
+    hasNames = true;
+    await view.refresh();
+    await settle();
+
+    expect(calls.some((query) => query.get("hostname") === name.hostname)).toBe(
+      true,
+    );
+    expect(view.snapshot.scope.kind).toBe("hostname");
+    expect(view.snapshot.hasMeasurements).toBe(true);
+    expect(view.snapshot.hasScopedDenials).toBe(true);
+    expect(view.snapshot.model.services).toEqual([service]);
+    expect(view.snapshot.roster).toEqual([]);
+    expect(view.snapshot.model.dnsDenials).toEqual([denial]);
+    expect(view.snapshot.dnsDenials).toEqual([]);
+    expect(view.snapshot.dnsDenialsLimited).toBe(true);
+
+    hasNames = false;
+    view.setPeriod("120");
+    await settle();
+
+    expect(view.snapshot.scope).toMatchObject({ kind: "dns", key: "named" });
+    expect(view.snapshot.hasMeasurements).toBe(false);
+    await settle();
+    expect(calls.at(-1)?.has("hostname")).toBe(false);
+  });
+
   it("uses service fields with opaque keys and preserves scope across empty periods", async () => {
     const calls: URLSearchParams[] = [];
 

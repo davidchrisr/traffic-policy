@@ -12,11 +12,20 @@ import {
   trafficWindow,
 } from "./traffic-period.ts";
 
+type NamedScope = {
+  kind: "domain" | "hostname";
+  instanceId: string;
+  name: string;
+  key: string;
+};
+
 export type MonitorScope =
   | { kind: "all" }
   | { kind: "instance"; instanceId: string }
+  | NamedScope
   | {
-      kind: "domain" | "hostname";
+      kind: "dns";
+      target: "domain" | "hostname";
       instanceId: string;
       name: string;
       key: string;
@@ -34,10 +43,17 @@ export interface MonitorViewState {
   model: MonitorSnapshot;
   roster: MonitorService[];
   names: MonitorSnapshot["names"];
+  namesTruncated: boolean;
+  rosterPolicy: Pick<
+    MonitorSnapshot,
+    "instances" | "rules" | "ruleSets" | "localNetworks" | "status"
+  >;
+  unregistered: MonitorSnapshot["unregistered"];
   reviews: MonitorSnapshot["reviews"];
   servicesTruncated: boolean;
   dnsDenials: MonitorSnapshot["dnsDenials"];
   dnsDenialsLimited: boolean;
+  hasScopedDenials: boolean;
   busy: boolean;
   // A whole-period event scan is running, and when the kept whole-period summary of this view was
   // scanned.
@@ -48,6 +64,7 @@ export interface MonitorViewState {
   error: string;
   hasMeasurements: boolean;
   hasRoster: boolean;
+  rosterStale: boolean;
 }
 
 // Polls refresh the event summary at most this often; user changes refresh it at once.
@@ -63,6 +80,7 @@ type Loader = (
 function selection(scope: MonitorScope): MonitorSelection {
   switch (scope.kind) {
     case "all":
+    case "dns":
       return {};
     case "instance":
       return { instanceId: scope.instanceId };
@@ -83,10 +101,32 @@ function selection(scope: MonitorScope): MonitorSelection {
   }
 }
 
+function rosterFields(snapshot: MonitorSnapshot) {
+  const { instances, rules, ruleSets, localNetworks, status, unregistered } =
+    snapshot;
+
+  return {
+    roster: snapshot.services,
+    names: snapshot.names,
+    namesTruncated: snapshot.namesTruncated,
+    rosterPolicy: { instances, rules, ruleSets, localNetworks, status },
+    unregistered,
+    reviews: snapshot.reviews,
+    servicesTruncated: snapshot.servicesTruncated,
+    dnsDenials: snapshot.dnsDenials,
+    dnsDenialsLimited: snapshot.dnsDenialsLimited,
+  };
+}
+
 export class MonitorView {
   private state: MonitorViewState;
   private loadedView: string;
   private loadedPeriod: string;
+  private pendingRoster: {
+    snapshot: MonitorSnapshot;
+    view: string;
+    period: string;
+  } | null = null;
   private listeners = new Set<(state: MonitorViewState) => void>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private started = false;
@@ -119,12 +159,8 @@ export class MonitorView {
       scope: { kind: "all" },
       ...period,
       model: initial,
-      roster: initial.services,
-      names: initial.names,
-      reviews: initial.reviews,
-      servicesTruncated: initial.servicesTruncated,
-      dnsDenials: initial.dnsDenials,
-      dnsDenialsLimited: initial.dnsDenialsLimited,
+      ...rosterFields(initial),
+      hasScopedDenials: false,
       busy: false,
       scanning: false,
       scannedAt: null,
@@ -132,6 +168,7 @@ export class MonitorView {
       error: "",
       hasMeasurements: true,
       hasRoster: true,
+      rosterStale: false,
     };
     this.loadedPeriod = this.periodKey();
     this.loadedView = this.viewKey();
@@ -154,23 +191,39 @@ export class MonitorView {
 
         this.publish({
           model,
-          roster: next.roster.services,
-          names: next.roster.names,
-          reviews: next.roster.reviews,
-          servicesTruncated: next.roster.servicesTruncated,
-          dnsDenials: next.roster.dnsDenials,
-          dnsDenialsLimited: next.roster.dnsDenialsLimited,
+          ...rosterFields(next.roster),
+          hasScopedDenials: next.model !== next.roster,
+          rosterStale: false,
           error: "",
         });
+
+        this.reconcileNameSelection();
       },
-      onError: (failure) =>
-        this.publish({
-          error:
-            failure instanceof Error && failure.name === "TimeoutError"
-              ? "Traffic refresh timed out. Try again."
-              : "Traffic could not be refreshed. Try again.",
-        }),
-      onBusy: (busy) => this.publish({ busy }),
+      onError: (failure) => {
+        const error =
+          failure instanceof Error && failure.name === "TimeoutError"
+            ? "Traffic refresh timed out. Try again."
+            : "Traffic could not be refreshed. Try again.";
+
+        const roster = this.pendingRoster;
+
+        if (roster && roster.view === this.viewKey()) {
+          this.loadedPeriod = roster.period;
+          this.publish({
+            ...rosterFields(roster.snapshot),
+            hasScopedDenials: false,
+            rosterStale: false,
+            error,
+          });
+          this.reconcileNameSelection();
+        } else {
+          this.publish({ rosterStale: true, error });
+        }
+      },
+      onBusy: (busy) => {
+        this.pendingRoster = null;
+        this.publish({ busy });
+      },
     });
   }
   get snapshot(): MonitorViewState {
@@ -191,7 +244,7 @@ export class MonitorView {
     ]);
   }
   private viewKey(scope = this.state.scope) {
-    return JSON.stringify([this.periodKey(), scope.kind, selection(scope)]);
+    return JSON.stringify([this.periodKey(), selection(scope)]);
   }
   private publish(patch: Partial<MonitorViewState>) {
     this.state = { ...this.state, ...patch };
@@ -203,7 +256,8 @@ export class MonitorView {
       );
     this.state = {
       ...this.state,
-      hasMeasurements: this.loadedView === this.viewKey(),
+      hasMeasurements:
+        this.state.scope.kind !== "dns" && this.loadedView === this.viewKey(),
       hasRoster: this.loadedPeriod === this.periodKey(),
       scannedAt:
         this.summary?.full && this.summary.view === this.viewKey()
@@ -222,6 +276,34 @@ export class MonitorView {
       if (!this.disposed) void this.refresh();
     });
   }
+  selectName(scope: NamedScope) {
+    const canHaveMeasurements =
+      scope.name !== "." &&
+      (!this.state.hasRoster ||
+        this.state.namesTruncated ||
+        this.state.names.some(
+          (name) =>
+            name.instanceId === scope.instanceId &&
+            (scope.kind === "hostname"
+              ? name.hostname
+              : (name.domain ?? name.hostname)) === scope.name,
+        ));
+
+    this.select(
+      canHaveMeasurements
+        ? scope
+        : { ...scope, kind: "dns", target: scope.kind },
+    );
+  }
+
+  private reconcileNameSelection() {
+    const scope = this.state.scope;
+
+    if (scope.kind === "dns") this.selectName({ ...scope, kind: scope.target });
+    else if (scope.kind === "domain" || scope.kind === "hostname")
+      this.selectName(scope);
+  }
+
   select(scope: MonitorScope) {
     const normalized = monitorSelectionSchema.parse(selection(scope));
     let next: MonitorScope;
@@ -229,6 +311,9 @@ export class MonitorView {
     switch (scope.kind) {
       case "all":
         next = { kind: "all" };
+        break;
+      case "dns":
+        next = scope;
         break;
       case "instance":
         next = { kind: "instance", instanceId: normalized.instanceId! };
@@ -264,7 +349,20 @@ export class MonitorView {
         break;
     }
 
-    if (this.viewKey(next) === this.viewKey()) return;
+    if (this.viewKey(next) === this.viewKey()) {
+      const current = this.state.scope;
+
+      if (
+        current.kind !== next.kind ||
+        (current.kind === "dns" &&
+          next.kind === "dns" &&
+          current.key !== next.key)
+      )
+        this.publish({ scope: next });
+
+      return;
+    }
+
     this.publish({ scope: next, error: "", scanError: "" });
     this.schedule();
   }
@@ -302,33 +400,56 @@ export class MonitorView {
 
     const view = this.viewKey(),
       period = this.periodKey(),
-      scope = this.state.scope;
+      scope = this.state.scope,
+      scoped = scope.kind !== "all" && scope.kind !== "dns",
+      named = scope.kind === "domain" || scope.kind === "hostname";
 
     const { window, query } = this.query();
     const kept = this.summary?.view === view ? this.summary : null;
 
     if (
-      scope.kind !== "all" &&
+      scoped &&
       !kept?.full &&
       (supersede || !kept || this.now() - kept.at >= EVENT_SUMMARY_REFRESH_MS)
     )
       query.set("events", "recent");
 
     return this.runner.run(async (signal) => {
-      const [model, roster] = await Promise.all([
-        this.load(query, signal),
-        scope.kind === "all"
-          ? Promise.resolve(null)
-          : this.load(new URLSearchParams(window), signal),
-      ]);
+      const measurementRead = this.load(query, signal);
 
-      return { model, roster: roster ?? model, view, period };
+      const rosterRead = scoped
+        ? this.load(new URLSearchParams(window), signal).then((snapshot) => {
+            if (named && !signal.aborted)
+              this.pendingRoster = { snapshot, view, period };
+
+            return snapshot;
+          })
+        : null;
+
+      try {
+        const [model, roster] = await Promise.all([
+          measurementRead,
+          rosterRead,
+        ]);
+
+        return { model, roster: roster ?? model, view, period };
+      } catch (failure) {
+        // Give DNS evidence the rest of the refresh deadline if named measurements fail first.
+        if (named && rosterRead) await rosterRead.catch(() => null);
+
+        throw failure;
+      }
     }, supersede);
   }
   // Summarizes the selected scope's events over the whole period, beyond the newest 100,000 events
   // a recent summary reads, outside the refresh batches so polls continue meanwhile.
   async scanWholePeriod(): Promise<void> {
-    if (this.disposed || this.state.scope.kind === "all") return;
+    if (
+      this.disposed ||
+      this.state.scope.kind === "all" ||
+      this.state.scope.kind === "dns"
+    )
+      return;
     this.fullScan?.controller.abort(
       new DOMException("Scan superseded", "AbortError"),
     );
