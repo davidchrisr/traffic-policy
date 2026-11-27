@@ -849,13 +849,6 @@
                   expandedNames.includes(domainKey),
                   revealMatches,
                 )}
-                {@const domainState = nameState(
-                  group.id,
-                  hostDecisions(domain.hosts),
-                  domain.hosts.flatMap((host) =>
-                    host.lookup ? [host.lookup] : [],
-                  ),
-                )}
                 <div
                   class="list-row monitor-row monitor-destination"
                   data-selected={nameScope?.key === domainKey}
@@ -902,11 +895,10 @@
                   </div>
                   <div class="monitor-actions">
                     <RuleDecision
-                      state={domainState.state}
+                      state="actions"
                       scope={domain.name === "."
                         ? `any destination for ${group.name}`
                         : domainTarget}
-                      description={domainState.description}
                       onallow={() =>
                         create(
                           "allow",
@@ -1320,12 +1312,18 @@
             : "Loading measurements…"}
         </p>{/if}
       {#if hasMeasurements}
+        {@const domainSelected = nameScope?.kind === "domain"}
         <h3
           class="section-title mt-6 mb-2"
-          title="Current configuration. Past traffic may have been decided by rules that have since changed."
+          title="Rules may have changed since traffic was recorded."
         >
-          Rules
+          {domainSelected ? "Saved rules" : "Rules"}
         </h3>
+        {#if domainSelected && model.servicesTruncated}<p
+            class="text-pending mb-2 text-xs"
+          >
+            Partial list
+          </p>{/if}
         {#each builtIns as row (`${row.direction}|${row.label}`)}
           <div class="list-row inspector-rule">
             <RuleDecision
@@ -1347,6 +1345,14 @@
           </div>
         {/each}
         {#each ruleRows as row (row.rule.id)}
+          {@const nameKind = domainSelected
+            ? row.rule.peer.kind === "domain"
+              ? "Domain"
+              : row.rule.peer.kind === "hostname"
+                ? "Hostname"
+                : null
+            : null}
+          {@const action = row.rule.action === "allow" ? "Allow" : "Block"}
           {@const own =
             isCatchAll(row.rule) ||
             (row.rule.subject.kind === "instance" &&
@@ -1358,9 +1364,13 @@
                 : isCatchAll(row.rule)
                   ? "default"
                   : row.rule.action}
-              scope={`rule ${ruleTitle(row.rule)}`}
-              description={row.note ??
-                `${row.rule.action === "allow" ? "Allows" : "Blocks"} this traffic`}
+              scope={`${nameKind ? `${nameKind.toLowerCase()} ` : ""}rule ${ruleTitle(row.rule)}`}
+              description={domainSelected
+                ? row.note
+                  ? `${action} rule. ${row.note}`
+                  : `${action} rule`
+                : (row.note ?? `${action}s this traffic`)}
+              descriptionLabel={domainSelected ? "Saved" : undefined}
               onallow={() => editRule(row.rule, "allow")}
               onblock={() => editRule(row.rule, "block")}
               locked={isCatchAll(row.rule)
@@ -1370,7 +1380,8 @@
             <span class="min-w-0" title={row.note ?? undefined}
               ><RuleLabel
                 rule={row.rule}
-                dns={row.dns}
+                peerPrefix={nameKind}
+                dns={domainSelected ? null : row.dns}
                 instances={own ? null : policy.instances}
                 ruleSets={policy.ruleSets}
                 path={own

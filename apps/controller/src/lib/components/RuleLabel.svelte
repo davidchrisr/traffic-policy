@@ -19,6 +19,7 @@
     ruleSets = [],
     path = null,
     direction,
+    peerPrefix = null,
   }: {
     rule: Rule;
     dns?: string | null;
@@ -30,6 +31,7 @@
     path?: string | null;
     // A packet's direction in place of the rule's; null shows none.
     direction?: Rule["direction"] | null;
+    peerPrefix?: string | null;
   } = $props();
 
   const shownDirection = $derived(
@@ -58,7 +60,7 @@
   <span class="min-w-0 break-words"
     >{#if isCatchAll(rule)}Catch-all{:else}{#if rule.peer.kind === "any" || rule.peer.kind === "gateway"}<BuiltInValue
           kind={rule.peer.kind}
-        />{:else}<DottedName
+        />{:else}{#if peerPrefix}{`${peerPrefix} `}{/if}<DottedName
           value={rule.peer.value}
         />{/if}{#if service}{` · ${service}`}{/if}{/if}</span
   >

@@ -6,6 +6,14 @@
   names and synthetic addresses in documentation, examples, and tests; exclude
   actual machine identities, local network arrangements, and user-specific
   paths.
-- UI text follows [Design](DESIGN.md): help text only where a control cannot
-  explain itself, in one short sentence; limits and internals belong in
-  [Architecture](docs/ARCHITECTURE.md).
+- For UI changes, read the relevant guidance in [Design](DESIGN.md) before
+  writing copy and include it in delegated review briefs. Before handoff, review
+  every added or expanded user-facing string, including copy added during review
+  fixes. Remove text that a label, icon, or layout already explains. Keep
+  necessary help to one short sentence and document numeric limits and
+  implementation details in [Architecture](docs/ARCHITECTURE.md).
+- In UI reviews, report a finding only when the change misses an approved
+  outcome, breaks existing behavior, or violates [Design](DESIGN.md). Give a
+  concrete example. Before suggesting new copy, a control, or a display state,
+  check whether the existing UI already handles the case. Omit optional
+  enhancements from findings.

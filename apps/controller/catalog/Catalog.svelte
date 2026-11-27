@@ -47,7 +47,7 @@
   // Labeled fixture: a temporary, high-priority outgoing rule for one TCP/UDP port.
   const exampleRule = ruleSchema.parse({
     id: "00000000-0000-4000-8000-000000000101",
-    instanceId: null,
+    subject: { kind: "global" },
     direction: "outgoing",
     peer: { kind: "ip", value: "203.0.113.10" },
     protocol: null,
@@ -681,6 +681,14 @@
         service to inspect it. The list comes before the timeline.
       </p>
       <div class="mb-4 grid gap-2" aria-label="Rule decision states">
+        <div class="flex items-center gap-3">
+          <RuleDecision
+            state="actions"
+            scope="domain example.test"
+            onallow={() => {}}
+            onblock={() => {}}
+          /><span class="text-sm">Domain actions</span>
+        </div>
         {#each [["allow", "Allowed by a rule"], ["block", "Blocked by a rule"], ["waiting", "Waiting for review"], ["varies", "Varies or depends on DNS"]] as const as [state, label] (state)}<div
             class="flex items-center gap-3"
           >

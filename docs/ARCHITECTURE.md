@@ -1014,7 +1014,9 @@ Within the 1,000-service listing, services with traffic come first and services
 with only drops follow, so a scan cannot push measured traffic out. When the
 last listed service has no traffic, every cut service has only drops, so Monitor
 says so without marking its sums partial; gateways never report traffic of zero
-bytes. Drops with no instance stay under unregistered drops.
+bytes. The domain inspector evaluates rules for the listed services and marks
+the rule list partial when services were omitted. Drops with no instance stay
+under unregistered drops.
 
 Monitor lists denied DNS lookups under their instance as hostname rows of their
 registrable domain, beside names observed in traffic, from the retained DNS

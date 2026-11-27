@@ -331,7 +331,10 @@ Settings catch-all blocks and a review is open, and both grey when only the
 catch-all decides, services differ, or the outcome depends on DNS. A service a
 built-in gateway accept admits shows a locked pair with the Check green. A pair
 without measured traffic is dimmed. Its accessible name states the decision in
-words; it has no hover tooltip.
+words; it has no hover tooltip. Domain rows show both icons in grey at normal
+contrast. Their buttons open the editor for the domain. The inspector shows
+which saved rules apply to observed services and labels domain and hostname
+rules by scope.
 
 The Settings-owned catch-all recedes like an inactive rule and offers no Edit,
 Disable, Delete, or decision buttons: the Rules list and inspector point to
