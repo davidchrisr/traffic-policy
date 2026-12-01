@@ -33,6 +33,7 @@
   const allowColor = $derived(
     state === "allow" ? "text-allow" : "text-muted-foreground",
   );
+
   const decisionDescription = $derived(
     description ? `. ${descriptionLabel}: ${description}` : "",
   );
