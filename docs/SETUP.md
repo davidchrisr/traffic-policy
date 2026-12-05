@@ -238,9 +238,10 @@ When the controller's stored format changes, recreate the test state or repair
 it manually before starting the new build. Gateway recovery does not convert the
 controller database.
 
-`dnsReleaseMode` is required in settings and saved policies; a missing mode is
-rejected. The example uses `require-allow`, which requires DNS approval before
-answer release.
+Settings and saved policies require an explicit `dnsReleaseMode`. The example
+uses `before-approval`, so registered clients can resolve names before a
+connection is approved. Select `require-allow` to require an effective outgoing
+Allow before releasing an answer.
 
 Upgrade the gateway while the controller is running and can reach it. Install
 the new outputs the same way as above, then restart `tp-enforcement` followed by
